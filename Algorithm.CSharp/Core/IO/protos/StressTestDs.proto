@@ -7,6 +7,16 @@ package QuantConnect.Algorithm.CSharp.Core.IO;
 
 option csharp_namespace = "QuantConnect.Algorithm.CSharp.Core.IO";
 
+// How the stress grid and the delta are measured.
+//   EARNINGS     : the existing earnings-release methodology — a dense gap range weighted by the
+//                  bimodal-t curve. Kept for the pre-earnings strategy.
+//   THETA_TARGET : the theta-capture book's own corner+ / corner- nodes, so the stress delta is
+//                  measured at the same shock distance the MILP constrained.
+enum StressTestMethodPb {
+  EARNINGS = 0;
+  THETA_TARGET = 1;
+}
+
 message RequestStressTestDsPb {
 
   string ts = 1;
@@ -18,12 +28,18 @@ message RequestStressTestDsPb {
   repeated MarketDataSnapByUnderlyingPb market_data_snaps = 4; 
   repeated SSVIParamsPb params = 5;
   AlgoModePb algo_mode = 6;
+  // Same corner/wing quantiles the target-portfolio request carries: the stress grid and the book
+  // must be measured at the same shock distance, or the EOD hedge is sized off a different profile.
+  double corner_sigma = 7;
+  double wing_sigma = 8;
+  int32 gap_window_days = 9;
+  StressTestMethodPb stress_test_method = 10;
 }
 
-message ResultStressTestDsPb {    
+message ResultStressTestDsPb {
   string ts = 1;
-  string underlying = 2;  
-  map<string, HoldingPb> holdings = 3;  
+  string underlying = 2;
+  map<string, HoldingPb> holdings = 3;
   map<string, double> ds_dnlv = 4;
   double delta_total = 5;
   double delta_total_across_ds = 6;

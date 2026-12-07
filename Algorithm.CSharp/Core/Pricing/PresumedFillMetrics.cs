@@ -1,3 +1,4 @@
+using QuantConnect.Algorithm.CSharp.Core;
 using QuantConnect.Orders;
 using QuantConnect.Securities.Option;
 using System;
@@ -17,7 +18,11 @@ namespace QuantConnect.Algorithm.CSharp.Core.Pricing
             Direction = qr.OrderDirection;
             IV = algo.PresumedFillIV[qr.Option];
             OptionContractWrap ocw = OptionContractWrap.E(algo, qr.Option, algo.Time.Date);
-            PresumedFillPrice = (decimal)ocw.NPV(IV, algo.MidPrice(qr.Underlying));
+            // Decimal throws OverflowException on NaN/Inf/huge doubles. This ctor runs on the ORDER EVENT
+            // path (via PriceModelPresumedFill), where an exception ends the run; "no presumed price" is
+            // handled by the caller, so fall back to the quote itself.
+            decimal presumed = Statics.SafeDecimal(ocw.NPV(IV, algo.MidPrice(qr.Underlying)));
+            PresumedFillPrice = presumed > 0 ? presumed : (qr.Option.BidPrice + qr.Option.AskPrice) / 2m;
             Discount = 0; // Math.Abs((decimal)qr.UtilityOrder.Utility / qr.Quantity) / (4*100);  too untested
             DiscountedPrice = qr.OrderDirection switch
             {

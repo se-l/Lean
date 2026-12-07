@@ -294,7 +294,7 @@ namespace QuantConnect.Algorithm.CSharp.Core.Risk
             return SecurityType switch
             {
                 // Change in Delta * Position
-                SecurityType.Option => ToDecimal(GetGreeks1(volatility ?? _algo.MidIV(Symbol)).Vanna) * BP * dIV * Mid0Underlying * Multiplier * Quantity,
+                SecurityType.Option => ToDecimal(GetGreeks1(volatility ?? _algo.MidIVSsviRisk(Symbol)).Vanna) * BP * dIV * Mid0Underlying * Multiplier * Quantity,
                 _ => 0
             };
         }
@@ -323,7 +323,7 @@ namespace QuantConnect.Algorithm.CSharp.Core.Risk
         private double SurfaceVega()
         {
             if (SecurityType != SecurityType.Option) return 0;
-            double iv = _algo.MidIVSsvi(Symbol);
+            double iv = _algo.MidIVSsviRisk(Symbol);
             if (!double.IsFinite(iv) || iv <= 0) return 0;
             return OptionContractWrap.E(_algo, (Option)Security, _algo.Time.Date).Vega(iv);
         }
@@ -341,7 +341,7 @@ namespace QuantConnect.Algorithm.CSharp.Core.Risk
                 double ivds = (double)SurfaceIVdS;
                 double vega = SurfaceVega();
                 if (!double.IsFinite(ivds) || !double.IsFinite(vega)) return 0m;
-                skew = _algo.Cfg.DeltaHedgeSkewScale * ToDecimal(vega * ivds) * Multiplier * Quantity;
+                skew = (1 - _algo.Cfg.DeltaHedgeSkewLambda) * ToDecimal(vega * ivds) * Multiplier * Quantity;
             }
             return skew;
         }
@@ -356,7 +356,7 @@ namespace QuantConnect.Algorithm.CSharp.Core.Risk
         {
             return SecurityType switch
             {
-                SecurityType.Option => ToDecimal(((1/6.0) * GetGreeks1(volatility ?? _algo.MidIV(Symbol)).DS3) * Math.Pow((double)Mid1Underlying * dS * (double)BP, 3)) * Multiplier * Quantity,
+                SecurityType.Option => ToDecimal(((1/6.0) * GetGreeks1(volatility ?? _algo.MidIVSsviRisk(Symbol)).DS3) * Math.Pow((double)Mid1Underlying * dS * (double)BP, 3)) * Multiplier * Quantity,
                 _ => 0
             };
         }
@@ -364,7 +364,7 @@ namespace QuantConnect.Algorithm.CSharp.Core.Risk
         {
             return SecurityType switch
             {
-                SecurityType.Option => ToDecimal(GetGreeks1(volatility ?? _algo.MidIV(Symbol)).Vega * dIV) * BP * Multiplier * Quantity,
+                SecurityType.Option => ToDecimal(GetGreeks1(volatility ?? _algo.MidIVSsviRisk(Symbol)).Vega * dIV) * BP * Multiplier * Quantity,
                 _ => 0
             };
         }
@@ -372,7 +372,7 @@ namespace QuantConnect.Algorithm.CSharp.Core.Risk
         {
             return SecurityType switch
             {
-                SecurityType.Option => ToDecimal(GetGreeks1(volatility ?? _algo.MidIV(Symbol)).DIV2 * Math.Pow(dIV * (double)BP, 2) * (double)(Multiplier * Quantity)),
+                SecurityType.Option => ToDecimal(GetGreeks1(volatility ?? _algo.MidIVSsviRisk(Symbol)).DIV2 * Math.Pow(dIV * (double)BP, 2) * (double)(Multiplier * Quantity)),
                 _ => 0
             };
         }
@@ -384,6 +384,11 @@ namespace QuantConnect.Algorithm.CSharp.Core.Risk
                 _ => 0
             };
         }
+        /// <summary>
+        /// USD theta over <paramref name="dT"/> calendar days. OptionContractWrap already returns theta
+        /// per day (the pricer's per-year rate is divided there), so this is a plain scaling — the
+        /// earlier form multiplied the raw per-year rate and every ThetaTotal reading was 365x too big.
+        /// </summary>
         public decimal ThetaTotal(decimal dT = 1) => ToDecimal(GetGreeks1().Theta) * Multiplier * Quantity * dT;
 
         public decimal IntrinsicValue1 => SecurityType switch
@@ -396,7 +401,19 @@ namespace QuantConnect.Algorithm.CSharp.Core.Risk
 
         // dIV
         public double Vega() => GetGreeks1().Vega;
-        public decimal VegaTotal() => ToDecimal(GetGreeks1().Vega) * Multiplier * Quantity;
+        /// <summary>
+        /// Vega in USD per VOL POINT (0.01 of vol) — the one unit this stack uses.
+        ///
+        /// The pricer returns dP/dσ per 1.00 vol, so the ×100 contract multiplier and the ÷100 vol
+        /// points both happen HERE. Every consumer (RISK line, snapshots, OTLP, any future budget)
+        /// then reads the same number: the 1.43-year AMAT contract that looked like -21,855 "per point"
+        /// is -218.55 per point, and that per-1.00-vol figure was being re-divided at each display site
+        /// with a different divisor (/100, /10000, ×BP). One unit, one place.
+        /// </summary>
+        public decimal VegaTotal() => ToDecimal(GetGreeks1().Vega) * Multiplier * Quantity / 100m;
+
+        /// <summary>Readability alias: the same per-vol-point number, named for what it is at a budget comparison.</summary>
+        public decimal VegaPerPointTotal() => VegaTotal();
         public double Ts0Sec { get => (Trade0.Ts0 - new DateTime(1970, 1, 1, 0, 0, 0)).TotalSeconds; }
         public decimal DP { get => P1 - Trade0.PriceFillAvg; }
         public decimal DPMid { get => Trade1?.Mid0 ?? Mid1 - Trade0.Mid0; }
@@ -433,7 +450,7 @@ namespace QuantConnect.Algorithm.CSharp.Core.Risk
         public double IVPrice1 { get => IVMid1; }
         public double DIVMid { get => IVMid1 - Trade0.IVMid0; }
         private PnLExplain _PnLExplain { get; set; }
-        public PnLExplain PnLExplain { get => _PnLExplain ??= GetPnLExplain(); }  // public getter for easy CSV export
+        public PnLExplain PnLExplain { get => GetPnLExplain(); }  // public getter for easy CSV export
 
         /// <summary>
         /// Initialize PnL Explain with Trade0 and other details, then update with PositionSnaps.

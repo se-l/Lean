@@ -35,10 +35,6 @@ namespace QuantConnect.Algorithm.CSharp.Core.Pricing
             OCW = OptionContractWrap.E(_algo, Option, _algo.Time.Date);
             WorstIV = InitWorstIV();
         }
-        private double IVFromFeedOrSolver(QuoteSide side, decimal price)
-        {
-            return OCW.IV(price, Spot, OptionContractWrap.Accuracy);
-        }
         private decimal NBBO => Direction == OrderDirection.Buy ? Option.BidPrice : Option.AskPrice;
         private decimal Spot => _algo.MidPrice(Underlying(Option.Symbol));
         public decimal Spread => _algo.Spread(Symbol);
@@ -115,8 +111,8 @@ namespace QuantConnect.Algorithm.CSharp.Core.Pricing
             WorstIV = (BidIV + AskIV) / 2;
         }
 
-        private double AskIV => IVFromFeedOrSolver(QuoteSide.Ask, Option.AskPrice);
-        private double BidIV => IVFromFeedOrSolver(QuoteSide.Bid, Option.BidPrice);
+        private double AskIV => OCW.IV(Option.AskPrice, Spot, OptionContractWrap.Accuracy);
+        private double BidIV => OCW.IV(Option.BidPrice, Spot, OptionContractWrap.Accuracy);
         private double WorseIV => Direction switch
         {
             OrderDirection.Buy => Math.Min(WorstIV + RatioSpreadTolerance * SpreadIV, (BidIV + AskIV) / 2),
@@ -163,6 +159,7 @@ namespace QuantConnect.Algorithm.CSharp.Core.Pricing
                 return price;
             }
 
+            using var _pcs = PricingCallSite.Scope("Buffer");
             decimal spot = _algo.MidPrice(Underlying(Option.Symbol));
             double priceIV = OCW.IV(price, Spot, OptionContractWrap.Accuracy);
 

@@ -35,7 +35,7 @@ namespace QuantConnect.Algorithm.CSharp.Core.Risk
         private List<Position> position0Cache;
         private decimal stressDsPlus0Cache;
         private decimal stressDsMinus0Cache;
-        private Dictionary<Tuple<Metric, decimal, decimal>, decimal> CachedMetric2F = new();
+        private Dictionary<Tuple<Metric, string, decimal>, decimal> CachedMetric2F = new();
 
         public RiskProfile(Foundations algo, Equity equity)
         {
@@ -110,7 +110,12 @@ namespace QuantConnect.Algorithm.CSharp.Core.Risk
 
         public decimal CachedMetric2Function(Metric metric, IEnumerable<Position> positions, double dX)
         {
-            var key = Tuple.Create(metric, PositionsQuantity(positions), (decimal)dX);
+            // Key on the BOOK, not on the sum of its quantities. Two different books with the same net
+            // quantity used to share a cached stress value, so after a target-portfolio change the
+            // curve kept returning numbers computed for the previous book — which is exactly how a
+            // stress profile ends up non-convex/concave from one snapshot to the next.
+            var bookKey = string.Join(";", positions.Select(p => p.Symbol.Value + ":" + p.Quantity));
+            var key = Tuple.Create(metric, bookKey, (decimal)dX);
             if (!CachedMetric2F.ContainsKey(key))
             {
                 CachedMetric2F[key] = Metric2Function[metric](positions, dX);

@@ -32,7 +32,7 @@ namespace QuantConnect.Algorithm.CSharp.Core
     public partial class Foundations : QCAlgorithm
     {
         public SecurityInitializerMine securityInitializer;
-        public JuliaPricingClient julia;
+        public RustPricingPool pricer;
         internal Resolution resolution;
 
         /// <summary>
@@ -55,6 +55,15 @@ namespace QuantConnect.Algorithm.CSharp.Core
         public Symbol symbolSubscribed;
         public Dictionary<Symbol, SecurityCache> PriceCache = new();
 
+        // Per-slice price-update dedupe: one equity quote tick reprices every option ticket of that
+        // underlying and several ticks share one slice. Quotes do not change inside a slice, so the
+        // second and later repricings of the same contract are pure waste. This is the single largest
+        // backtest cost measured on AMAT 2026-08-17 (23,838 UPDATE LIMIT lines / 566 slices).
+        private readonly Dictionary<Symbol, DateTime> _lastPriceUpdateSlice = new();
+
+        // PERF counters, reset at the end of every slice when Cfg.PerfProfile is on.
+        public long PerfReprices, PerfSweeps, PerfUtilities, PerfSignals;
+
         public virtual bool HasActiveRequests() => false;
 
         /// <summary>Broker connectivity, as far as pacing is concerned. Overridden where a client exists.</summary>
@@ -68,9 +77,6 @@ namespace QuantConnect.Algorithm.CSharp.Core
 
         private bool _pacingUnavailableLogged;
 
-        /// <summary>True when the pricer-cache plane runs (set by the algorithm's Initialize).
-        /// The IV indicator reads this to decide whether a cache lookup precedes the feed IV.</summary>
-        public bool PricerCacheEnabled;
         public SecurityExchangeHours SecurityExchangeHours;
         private DateTime endOfDay;
         /// <summary>EXECUTION surface — prices resting limit orders (`GetSurfaceQuote`, sweep model IV/vega).</summary>
@@ -233,6 +239,13 @@ namespace QuantConnect.Algorithm.CSharp.Core
             // Backtests run the pass inline so fills stay deterministic; live runs it off-thread and
             // applies the result on a later slice. Cfg.SignalsAsync can force async in a backtest.
             AsyncSignals = LiveMode || Cfg.SignalsAsync;
+
+            // Moneyness replica: verify it against the RPC once per (ticker, day) unless disabled, and
+            // on a mismatch commit the day to one path (default: the replica, so no per-quote round trip).
+            MoneynessForward.Reconcile = Cfg.MoneynessForwardReconcile;
+            MoneynessForward.UseRpcOnMismatch = Cfg.MoneynessForwardUseRpcOnMismatch;
+            Log($"{Time} InitializeAlgo: MoneynessForward reconcile={MoneynessForward.Reconcile} " +
+                $"onMismatch={(MoneynessForward.UseRpcOnMismatch ? "rpc" : "local")}.");
             TaskHandler.Timed = ReportTask;
             IvSolveAsync = LiveMode;
             StartIvSolver();
@@ -323,13 +336,12 @@ namespace QuantConnect.Algorithm.CSharp.Core
                 {
                     var option = QuantConnect.Symbol.CreateCanonicalOption(equity.Symbol, Market.USA, $"?{equity.Symbol}");
                     options.Add(option);
-                    
-                    // Only subscribing on need-to-know basis: Holdings, contracts in TargetPortfolio
-                    // var subscribedSymbols = AddOptionIfScoped(option);
-                    // subscriptions += subscribedSymbols.Count;
                 }
                 UnderlyingMovedX[(equity.Symbol, 0.005m)].UnderlyingMovedXEvent += (sender, e) => RunSignals(e);
                 UnderlyingMovedX[(equity.Symbol, 0.005m)].UnderlyingMovedXEvent += (sender, e) => SnapPositions();
+                
+                decimal underlyingMovedX2CheckDeltaRiskExceedingBand = Cfg.UnderlyingMovedX2CheckDeltaRiskExceedingBand.TryGetValue(ticker, out underlyingMovedX2CheckDeltaRiskExceedingBand) ? underlyingMovedX2CheckDeltaRiskExceedingBand : Cfg.UnderlyingMovedX2CheckDeltaRiskExceedingBand[CfgDefault];
+                UnderlyingMovedX[(equity.Symbol, underlyingMovedX2CheckDeltaRiskExceedingBand)].UnderlyingMovedXEvent += (sender, e) => PfRisk.CheckHandleDeltaRiskExceedingBand(e);
                 //UnderlyingMovedX[(equity.Symbol, 0.002m)].UnderlyingMovedXEvent += RiskProfiles[equity.Symbol].OnDS;
             }
             SecurityExchangeHours = MarketHoursDatabase.FromDataFolder().GetExchangeHours(Market.USA, symbolSubscribed, SecurityType.Equity);
@@ -353,6 +365,14 @@ namespace QuantConnect.Algorithm.CSharp.Core
             // Before EOD - stop trading & overnight hedge
             Schedule.On("CancelOpenOptionTickets", DateRules.EveryDay(symbolSubscribed), TimeRules.At(mmWindow.End), CancelOpenOptionTickets);  // Stop MM
             Schedule.On("HedgeDeltaFlat", DateRules.EveryDay(symbolSubscribed), TimeRules.BeforeMarketClose(symbolSubscribed, Cfg.MinutesBeforeMarketCloseHedgeDeltaFlat), HedgeDeltaFlat);
+            // Same hedge once pre-market, before the opening auction can move the book: the overnight
+            // gap lands on whatever delta the close left behind, and the first in-session hedge is
+            // otherwise blocked until 09:30 by the IsMyMarketOpen guard. Config value 0 disables it.
+            if (Cfg.MinutesBeforeMarketOpenHedgeDeltaFlat > 0)
+            {
+                Schedule.On("HedgeDeltaFlatPreMarket", DateRules.EveryDay(symbolSubscribed),
+                    TimeRules.BeforeMarketOpen(symbolSubscribed, Cfg.MinutesBeforeMarketOpenHedgeDeltaFlat), HedgeDeltaFlatPreMarket);
+            }
             Schedule.On("OnMarketClose", DateRules.EveryDay(symbolSubscribed), TimeRules.BeforeMarketClose(symbolSubscribed), OnMarketClose);  // just some logging & cache clearing
 
             // Logging events
@@ -367,7 +387,7 @@ namespace QuantConnect.Algorithm.CSharp.Core
 
             // Wiring up events
             NewBidAskEventHandler += OnNewBidAskEventUpdateLimitPrices;
-            NewBidAskEventHandler += OnNewBidAskEventCheckRiskLimits;
+            // NewBidAskEventHandler += OnNewBidAskEventCheckRiskLimits;  // Very correct, bit costs performance. Moved to a callback whenever underlying changed by x %
 
             RiskLimitExceededEventHandler += OnRiskLimitExceededEventHedge;
 
@@ -528,6 +548,8 @@ namespace QuantConnect.Algorithm.CSharp.Core
 
         private void OnDataCore(Slice slice)
         {
+            long perfEnter = Cfg.PerfProfile ? Stopwatch.GetTimestamp() : 0;
+
             // Live config deltas land here, on the algorithm thread: a settings object read by this
             // cycle never changes underneath it. Applied during warm-up too — a knob changed before
             // the session opens should be in force at the open.
@@ -575,8 +597,24 @@ namespace QuantConnect.Algorithm.CSharp.Core
             }
 
             if (IsWarmingUp) return;
+            PerfReprices = PerfSweeps = PerfUtilities = PerfSignals = 0;
+            long perfBody = Cfg.PerfProfile ? Stopwatch.GetTimestamp() : 0;
+            long perfMark = perfBody;
+
+            long perfPaceStart = Cfg.PerfProfile ? Stopwatch.GetTimestamp() : 0;
             PaceBacktestNearRealtime();
+            long perfPace = Cfg.PerfProfile ? Stopwatch.GetTimestamp() - perfPaceStart : 0;
+
+            long perfWarnStart = Cfg.PerfProfile ? Stopwatch.GetTimestamp() : 0;
             WarnIfProcessedMarketDataIsLagging(slice);
+            long perfWarn = Cfg.PerfProfile ? Stopwatch.GetTimestamp() - perfWarnStart : 0;
+
+            // Two very different costs hide in the quote loop: Publish() runs every NewBidAsk handler
+            // synchronously on this thread (repricing, sweeps, order updates), while Cache.Clone() is a
+            // per-symbol copy of the whole security cache. Split them, or a slow slice says nothing.
+            long perfQuotePublish = 0;
+            long perfQuoteClone = 0;
+            long perfQuoteStart = Cfg.PerfProfile ? Stopwatch.GetTimestamp() : 0;
 
             foreach (Symbol symbol in slice.QuoteBars.Keys)
             {
@@ -584,14 +622,26 @@ namespace QuantConnect.Algorithm.CSharp.Core
                 {
                     continue;
                 }
+                long handlerMark = Cfg.PerfProfile ? Stopwatch.GetTimestamp() : 0;
                 if (IsEventNewQuote(symbol)) // also called in Consolidator. Should cache result at timestamp, update PriceCache and read here from cache.
                 {
                     Publish(new NewBidAskEventArgs(symbol));
                 }
+                if (Cfg.PerfProfile) perfQuotePublish += Stopwatch.GetTimestamp() - handlerMark;
+
+                long cloneMark = Cfg.PerfProfile ? Stopwatch.GetTimestamp() : 0;
                 PriceCache[symbol] = Securities[symbol].Cache.Clone();
+                if (Cfg.PerfProfile) perfQuoteClone += Stopwatch.GetTimestamp() - cloneMark;
             }
 
-            PfRisk.ResetCache();
+            long perfPublish = 0;
+            long perfQuotes = 0;
+            if (Cfg.PerfProfile)
+            {
+                perfQuotes = Stopwatch.GetTimestamp() - perfQuoteStart;
+                perfPublish = perfPace + perfWarn + perfQuotes;
+                perfMark = Stopwatch.GetTimestamp();
+            }
 
             foreach (Symbol underlying in equities)
             {
@@ -604,9 +654,40 @@ namespace QuantConnect.Algorithm.CSharp.Core
                 }
             }
 
+            long perfSignals = 0;
+            if (Cfg.PerfProfile)
+            {
+                perfSignals = Stopwatch.GetTimestamp() - perfMark;
+                perfMark = Stopwatch.GetTimestamp();
+            }
+
             // Results of any off-thread signal pass, applied here on the algorithm thread.
             DrainCompletedSignals();
             TaskHandler.RunTasks();
+
+            if (Cfg.PerfProfile)
+            {
+                LogPerfSlice(perfBody, perfPublish, perfSignals, Stopwatch.GetTimestamp() - perfMark,
+                    perfEnter, perfPace, perfWarn, perfQuotes, perfQuotePublish, perfQuoteClone);
+            }
+        }
+
+        /// <summary>
+        /// One line per slice: what the body cost and how many expensive calls it made. Counters are
+        /// per slice, so `reprices=0 sweeps=0` on a slow slice means the time went somewhere else.
+        /// </summary>
+        private void LogPerfSlice(long bodyStart, long publishTicks, long signalTicks, long drainTicks,
+            long enterTicks, long paceTicks, long warnTicks, long quotesTicks, long quotePublishTicks, long quoteCloneTicks)
+        {
+            double Ms(long ticks) => ticks * 1000.0 / Stopwatch.Frequency;
+            double bodyMs = Ms(Stopwatch.GetTimestamp() - bodyStart);
+            if (bodyMs < Cfg.PerfProfileMinMs) return;
+            double preMs = Ms(bodyStart - enterTicks);
+            Log($"PERF slice={Time:HH:mm:ss} body={bodyMs:0}ms " +
+                $"pre={preMs:0}ms pace={Ms(paceTicks):0}ms warn={Ms(warnTicks):0}ms quotes={Ms(quotesTicks):0}ms " +
+                $"(publishHandlers={Ms(quotePublishTicks):0}ms clone={Ms(quoteCloneTicks):0}ms) " +
+                $"signals={Ms(signalTicks):0}ms drain={Ms(drainTicks):0}ms | " +
+                $"reprices={PerfReprices} sweeps={PerfSweeps} utilities={PerfUtilities} signals={PerfSignals}");
         }
 
         public void PaceBacktestNearRealtime()
@@ -651,12 +732,12 @@ namespace QuantConnect.Algorithm.CSharp.Core
             decimal spot = MidPrice(Underlying(symbol));
             if (symbol.SecurityType != SecurityType.Option) return;
 
-            double deltaSign = OptionContractWrap.E(this, (Option)Securities[symbol], Time.Date).Delta(MidIV(symbol), spot);
+            double deltaSign = OptionContractWrap.E(this, (Option)Securities[symbol], Time.Date).Delta(MidIVSsviRisk(symbol), spot);
 
             var tickets = orderTickets.Values.SelectMany(t => t).Where(t => Underlying(t.Symbol) == Underlying(symbol) && t.SecurityType == SecurityType.Option).ToList();
             foreach (OrderTicket t in tickets)
             {
-                if (OptionContractWrap.E(this, (Option)Securities[t.Symbol], Time.Date).Delta(MidIV(t.Symbol), spot) * deltaSign > 0)
+                if (OptionContractWrap.E(this, (Option)Securities[t.Symbol], Time.Date).Delta(MidIVSsviRisk(t.Symbol), spot) * deltaSign > 0)
                 {
                     Cancel(t, "DeltaSign");
                 }
@@ -857,6 +938,7 @@ namespace QuantConnect.Algorithm.CSharp.Core
 
         public void SnapPositions()
         {
+            using var _pcs = PricingCallSite.Scope("Snap");
             if (IsWarmingUp ||
                 Time.TimeOfDay <= mmWindow.Start ||
                 Time.TimeOfDay >= mmWindow.End
@@ -902,12 +984,70 @@ namespace QuantConnect.Algorithm.CSharp.Core
 
             foreach (Symbol symbol in ticker.Select(tickerStr => Securities[tickerStr].Symbol))
             {
-                if (!HasSsviSurface(symbol))
+                if (!HasSsviSurface(symbol, out string reason))
                 {
-                    Log($"{Time} HedgeDeltaFlat: {symbol} skipped — no SSVI surface yet, so option delta is not measurable and the hedge would be sized off the equity position alone.");
+                    Log($"{Time} HedgeDeltaFlat: {symbol} skipped — {reason}.");
                     continue;
                 }
                 Log($"{Time} HedgeDeltaFlat: {symbol}");
+                HedgeOptionWithUnderlying(symbol);
+            }
+        }
+
+        /// <summary>
+        /// Minutes before the open at which hedging becomes permitted. Negative because
+        /// <see cref="IsMyMarketOpen"/> tests `Time &gt;= currentMarketOpen + offset`.
+        /// </summary>
+        private TimeSpan HedgeOpenOffset => TimeSpan.FromMinutes(-Cfg.MinutesBeforeMarketOpenHedgeDeltaFlat);
+
+        /// <summary>
+        /// The pre-market delta hedge (09:15 with the default config). Everything about the sizing is
+        /// the in-session path — <see cref="HedgeOptionWithUnderlying"/> → PfRisk → per-contract delta
+        /// off the risk SSVI surface — which is exactly why it can run with no option quotes: the
+        /// surface is T-1's fit and the spot is the live pre-market equity mid.
+        ///
+        /// What it needs on top of the in-session hedge is proof in the log: a hedge taken on a stale
+        /// surface at an unquoted book must be visible, so report the spot and how many held contracts
+        /// the surface could actually price (unpriced ones fall back to intrinsic and contribute a
+        /// delta that is intrinsic-only — fine, but it must be counted, not guessed).
+        /// </summary>
+        public void HedgeDeltaFlatPreMarket()
+        {
+            if (IsWarmingUp) return;
+
+            foreach (Symbol symbol in ticker.Select(tickerStr => Securities[tickerStr].Symbol))
+            {
+                if (!IsMyMarketOpen(symbol, HedgeOpenOffset))
+                {
+                    Log($"{Time} HedgeDeltaFlatPreMarket: {symbol} skipped — outside the pre-market hedge window " +
+                        $"({Cfg.MinutesBeforeMarketOpenHedgeDeltaFlat} min before open).");
+                    continue;
+                }
+                if (!HasSsviSurface(symbol, out string reason))
+                {
+                    Log($"{Time} HedgeDeltaFlatPreMarket: {symbol} skipped — {reason}.");
+                    continue;
+                }
+
+                decimal spot = MidPrice(symbol);
+                int priced = 0, unpriced = 0;
+                foreach (Security held in Securities.Values)
+                {
+                    if (held.Type != SecurityType.Option || held.Symbol.Underlying != symbol) continue;
+                    if (Portfolio[held.Symbol].Quantity == 0) continue;
+                    if (TrySurfacePrice((Option)held, spot, out decimal modelPrice))
+                    {
+                        priced++;
+                        Log($"{Time} HedgeDeltaFlatPreMarket: {held.Symbol} surface IV={MidIVSsviRisk(held.Symbol):0.0000} " +
+                            $"modelPrice={modelPrice:0.######} at spot={spot} (no quote yet).");
+                    }
+                    else
+                    {
+                        unpriced++;
+                    }
+                }
+
+                Log($"{Time} HedgeDeltaFlatPreMarket: {symbol} spot={spot} surfacePriced={priced} unpriced={unpriced}");
                 HedgeOptionWithUnderlying(symbol);
             }
         }
@@ -921,6 +1061,29 @@ namespace QuantConnect.Algorithm.CSharp.Core
         /// Read Live Holdings from file or pass in arguments.
         /// For best comparison with IB, use market midnight closing prices. Best approximation: T-1 closing prices.
         /// </summary>
+        public SnapWriter _snapWriter;
+        public ObservationWriter _observationWriter;
+
+        /// <summary>
+        /// Snapshot the book to ClickHouse every <paramref name="every"/> while the market is open.
+        /// Inert unless CLICKHOUSE_URL is configured, so an ordinary run pays nothing. The snap is
+        /// the research plane: OTLP carries the scalars, this carries the stress curve and the
+        /// holdings vector, which are arrays and do not fit a metric.
+        /// </summary>
+        public void ScheduleSnaps(Symbol underlying, TimeSpan every)
+        {
+            if (!SnapWriter.IsConfigured) return;
+
+            Schedule.On(DateRules.EveryDay(underlying), TimeRules.Every(every), () =>
+            {
+                if (IsWarmingUp) return;
+                if (!Securities[underlying].Exchange.ExchangeOpen) return;
+                (_snapWriter ??= new SnapWriter(this)).Write(underlying);
+                (_observationWriter ??= new ObservationWriter(this)).Write(underlying);
+            });
+            Log($"{Time} ScheduleSnaps: every {every.TotalMinutes:0} min for {underlying.Value}");
+        }
+
         public void SetBacktestingHoldings()
         {
             // if (LiveMode || !Cfg.BacktestingHoldings.Any()) return;
@@ -937,7 +1100,7 @@ namespace QuantConnect.Algorithm.CSharp.Core
                         {
                             var optionSymbol = QuantConnect.Symbol.CreateCanonicalOption(underlyingTicker, Market.USA, $"?{underlyingTicker}");
                             var contractSymbols = OptionChainProvider.GetOptionContractList(optionSymbol, Time);
-                            contractSymbols.Where(s => s.Value == ticker).DoForEach(contractSymbol => AddOptionContract(contractSymbol, Resolution.Second, fillForward: false, extendedMarketHours: true));
+                            contractSymbols.Where(s => s.Value == ticker).DoForEach(contractSymbol => AddOptionContract(contractSymbol, Resolution.Second, fillForward: false, extendedMarketHours: false));
                         }
                         else if (!Securities.Keys.Contains(underlyingTicker))
                         {
@@ -981,6 +1144,11 @@ namespace QuantConnect.Algorithm.CSharp.Core
             decimal mid = MidPrice(symbol);
             return OptionContractWrap.E(this, (Option)Securities[symbol], Time.Date).IV(mid, MidPrice(Underlying(symbol)), 0.0001);
         }
+        public double MidIV(Symbol symbol, decimal price, decimal spot)
+        {
+            if (symbol.SecurityType != SecurityType.Option) return double.NaN;
+            return OptionContractWrap.E(this, (Option)Securities[symbol], Time.Date).IV(price, spot, 0.0001);
+        }
 
         /// <summary>
         /// RISK-surface IV: greeks, risk metrics and the delta hedge read this one. When a distinct
@@ -995,6 +1163,10 @@ namespace QuantConnect.Algorithm.CSharp.Core
         /// </summary>
         public double MidIVSsviExecution(Symbol symbol) =>
             MidIVSsviFrom(IvSurfaceSsviExecution, symbol);
+        
+        public double MidIVSsviExecution(Symbol symbol, decimal price, decimal spot) =>
+            MidIVSsviFrom(IvSurfaceSsviExecution, symbol, price, spot);
+        public double MidIVSsviRisk(Symbol symbol) => MidIVSsviFrom(IvSurfaceSsviRisk, symbol);
 
         private double MidIVSsviFrom(Dictionary<Equity, IIVSurface> surfaces, Symbol symbol)
         {
@@ -1008,6 +1180,20 @@ namespace QuantConnect.Algorithm.CSharp.Core
             }
 
             return ssviSurface.IV(option);
+        }
+
+        private double MidIVSsviFrom(Dictionary<Equity, IIVSurface> surfaces, Symbol symbol, decimal price, decimal spot)
+        {
+            if (symbol.SecurityType != SecurityType.Option) return 0;
+
+            Option option = (Option)Securities[symbol];
+            Equity equity = (Equity)option.Underlying;
+            if (!surfaces.TryGetValue(equity, out IIVSurface ivSurface) || ivSurface is not IVSurfaceSSVI ssviSurface || !ssviSurface.IsCalibrated || !ssviSurface.HasParams(option))
+            {
+                return MidIV(symbol, price, spot);
+            }
+
+            return ssviSurface.IV(option, spot);
         }
 
         public Equity ToEquity(Symbol underlying) => (Equity)Securities[underlying];
@@ -1028,26 +1214,6 @@ namespace QuantConnect.Algorithm.CSharp.Core
                 Log($"{Time} AlertLateSubmitRequests. Late SubmitRequests: {string.Join(", ", lateSubmitRequests.Select(r => r.OrderId))}");
                 DiscordClient.Send($"AlertLateSubmitRequests. Late SubmitRequests: {string.Join(", ", lateSubmitRequests.Select(r => r.OrderId))}", DiscordChannel.Emergencies, LiveMode);
             }
-        }
-        public decimal DiscountedValue(decimal cashFlow, Option option, decimal? discountRate = null)
-        {
-            return DiscountedValue(cashFlow, Time.Date, option.Expiry.Date, discountRate);
-        }
-        public decimal DiscountedValue(decimal cashFlow, DateTime presentDate, DateTime futureDate, decimal? discountRate = null)
-        {
-            return DiscountedValue(cashFlow, (futureDate - presentDate).TotalDays / 365, discountRate);
-        }
-        public decimal DiscountedValue(decimal cashFlow, double years, decimal? discountRate = null)
-        {
-            decimal _discountRate = discountRate ?? Cfg.DiscountRatePortfolioCAGR;
-            // Calculate the discount factor for the entire period (discrete compounding)
-            // decimal discountFactor = (decimal)Math.Pow(1 + (double)discountRate / 365, days);
-
-            // Calculate the discount factor using continuous compounding
-            decimal discountFactor = (decimal)Math.Exp(-(double)_discountRate * years);
-
-            // Calculate the present value of the cash flow
-            return cashFlow * discountFactor;
         }
         protected void ConsumeSignal()
         {
@@ -1368,7 +1534,17 @@ namespace QuantConnect.Algorithm.CSharp.Core
                     regimes.Contains(MarketRegime.PostEarningsRelease) &&
                     !(o.Symbol.ID.Date <= Time.Date)
                     && Portfolio[o.Symbol].Quantity != 0  // Need to exit eventually
+                    // Theta profile: exit only what a book actually asks us to exit. With no target
+                    // entry the contract must never trade - and it must never be read as a zero target
+                    // either, which would turn "no book yet" into "flatten the position".
+                    && (!UseThetaProfile(equity.Symbol) || TargetHoldings.ContainsKey(o.Symbol))
                 )
+                // Theta profile: a target book is an instruction to TRADE, not just to exit. Without
+                // this branch a flat book (AMAT NoHoldings 2026-08-17) scoped nothing at all: every
+                // contract failed Portfolio[].Quantity != 0, so the shipped book was never acted on.
+                || (UseThetaProfile(equity.Symbol)
+                    && TargetHoldings.TryGetValue(o.Symbol, out decimal thetaTarget)
+                    && thetaTarget != Portfolio[o.Symbol].Quantity)
                 || ManualOrderInstructionBySymbol.ContainsKey(o.Symbol.Value)  // from config
                 || (beforeEarnings.Intersect(regimes).Any() && TargetHoldings.ContainsKey(o.Symbol))
                 || (regimes.Contains(MarketRegime.PreEarningsReleaseBeforeMarketClose) && RiskScenarioHandler.TradableOptions.ContainsKey(equity) && RiskScenarioHandler.TradableOptions[equity].Contains(o));
@@ -1414,24 +1590,6 @@ namespace QuantConnect.Algorithm.CSharp.Core
             else if (IsAfterEarningsRelease(underlying))
             {
                 regimes.Add(MarketRegime.PostEarningsRelease);
-            }
-
-            bool upcomingEventLongIV = Cfg.UpcomingEventLongIV.TryGetValue(underlying, out upcomingEventLongIV) ? upcomingEventLongIV : Cfg.UpcomingEventLongIV[CfgDefault];
-            int upcomingEventCalendarSpreadStartDaysPrior = Cfg.UpcomingEventCalendarSpreadStartDaysPrior.TryGetValue(underlying, out upcomingEventCalendarSpreadStartDaysPrior) ? upcomingEventCalendarSpreadStartDaysPrior : Cfg.UpcomingEventCalendarSpreadStartDaysPrior[CfgDefault];
-            foreach (var announcement in EarningsBySymbol[underlying].OrderBy(a => a.Date))
-            {
-                if (Time.Date > announcement.Date) continue;
-                if (upcomingEventLongIV && Time.Date >= announcement.Date - TimeSpan.FromDays(20) && Time.Date < announcement.Date - TimeSpan.FromDays(3))
-                {
-                    //Log($"{Time} SetTradingRegime {underlying}: {Regime.BuyEvent}. announcement.Date: {announcement.Date}");
-                    regimes.Add(MarketRegime.BuyEvent);
-                }
-                if (Time.Date >= announcement.Date - TimeSpan.FromDays(upcomingEventCalendarSpreadStartDaysPrior) && Time.Date <= announcement.Date)
-                {
-                    //Log($"{Time} SetTradingRegime {underlying}: {Regime.SellEventCalendarHedge}. announcement.Date: {announcement.Date}");
-                    regimes.Add(MarketRegime.SellEventCalendarHedge);
-                }
-                break;
             }
 
             return regimes;
@@ -1515,7 +1673,7 @@ namespace QuantConnect.Algorithm.CSharp.Core
             // deepens its queue. Two pool threads are left free because each worker blocks on its
             // reply (sync GetResult) and the TCS continuations need a thread to complete on.
             int parallelism = Math.Max(1, Math.Min(
-                Math.Min(scope.Count, julia?.Budget.Capacity ?? Environment.ProcessorCount),
+                Math.Min(scope.Count, pricer?.Budget.Capacity ?? Environment.ProcessorCount),
                 Math.Max(2, Environment.ProcessorCount - 2)));
             batch.Parallelism = parallelism;
 
@@ -1574,14 +1732,51 @@ namespace QuantConnect.Algorithm.CSharp.Core
                 ? CreateUtility(scoped.Option, scoped.QuantityBuy, scoped.BidPrice)
                 : null;
 
+            // ── theta profile: the Mind target is the instruction ────────────────
+            // Trade the difference to the target, whatever the utilities say. The per-leg utility
+            // loop is what drifted the book away from the target within minutes of applying it
+            // (2026-08-17: vega +52.8 returned, -60.5 held), which made a backtest incomparable
+            // with the research walk. Direction comes from the target; the size comes from
+            // QuantityToTargetHolding (and its delta cap) in SignalQuantity.
+            if (UseThetaProfile(Underlying(scoped.Symbol)) && TargetHoldings.ContainsKey(scoped.Symbol))
+            {
+                // One working order per contract at a time. Without this the target diff re-fires on
+                // every pass while the previous order is still resting: 27 submissions for the same
+                // contract in one run, 485 orders and 353 USD of fees against a 20-lot book.
+                if (Transactions.GetOpenOrders(scoped.Symbol).Count > 0) return null;
+                decimal toTarget = QuantityToTargetHolding(scoped.Symbol);
+                if (toTarget == 0) return null;
+                if (toTarget > 0 && utilBuy != null)
+                {
+                    UtilityTelemetry.Emit(utilBuy, Cfg.OtelUtilityMetrics);
+                    return new Signal(scoped.Symbol, OrderDirection.Buy, utilBuy);
+                }
+                if (toTarget < 0 && utilSell != null)
+                {
+                    UtilityTelemetry.Emit(utilSell, Cfg.OtelUtilityMetrics);
+                    return new Signal(scoped.Symbol, OrderDirection.Sell, utilSell);
+                }
+                // Target side not quotable this pass: do NOT substitute a utility trade.
+                return null;
+            }
+
+            // UtilNo is a VETO, not a summand: no target entry (or a target the order would move away
+            // from) means the contract must not trade, whatever the gamma/capital/equity terms say.
+            // Without this a large positive term outvoted the -2000 and the algo traded a book it had
+            // no target for (AMAT 2026-08-14: buy-backs with no TargetPortfolio behind them).
+            if (utilSell != null && utilSell.UtilityTargetHoldings <= UtilityOrderBase.UtilNo) utilSell = null;
+            if (utilBuy != null && utilBuy.UtilityTargetHoldings <= UtilityOrderBase.UtilNo) utilBuy = null;
+
             if (utilSell != null && utilSell.Utility >= minUtility &&
                 (utilBuy == null || utilSell.Utility >= utilBuy.Utility))
             {
+                UtilityTelemetry.Emit(utilSell, Cfg.OtelUtilityMetrics);
                 return new Signal(scoped.Symbol, OrderDirection.Sell, utilSell);
             }
             if (utilBuy != null && utilBuy.Utility >= minUtility &&
                 (utilSell == null || utilBuy.Utility > utilSell.Utility))
             {
+                UtilityTelemetry.Emit(utilBuy, Cfg.OtelUtilityMetrics);
                 return new Signal(scoped.Symbol, OrderDirection.Buy, utilBuy);
             }
             return null;
@@ -1611,26 +1806,11 @@ namespace QuantConnect.Algorithm.CSharp.Core
                 $"(avg={avgOptionMs:0.0}ms/option, serial-equivalent={batch.SerialMs:0}ms, parallelism={batch.Parallelism}, " +
                 $"speedup={batch.Speedup:0.0}x).");
 
-            Log($"{Time} GetDesiredOrders: {underlying}. JuliaPricing since last report (run totals in brackets): {JuliaPricingClient.StatsSinceLast()}");
+            Log($"{Time} GetDesiredOrders: {underlying}. RustPricing since last report (run totals in brackets): {RustPricingPool.StatsSinceLast()}");
 
-            // The cache-plane counterpart: per-greek hit/miss of the pricer cache (Iv/Delta/Theta/
-            // Vega/Volga), to be read next to the JuliaPricing round-trip stats above — hits here
-            // are round trips avoided; misses (incl. sigma mismatches) are what got published to
-            // the feeder for warming.
-            var pricerCache = (this as Earnings.EarningsAlgorithm)?.PricerCache;
-            if (pricerCache != null)
-            {
-                Log($"{Time} GetDesiredOrders: {underlying}. UtilityCache since last report: {UtilityCacheStatsSinceLast()}");
-                Log($"{Time} GetDesiredOrders: {underlying}. PricerCache since last report (run totals in brackets): {pricerCache.StatsByKindSinceLast()}");
-                Log($"{Time} GetDesiredOrders: {underlying}. Pricing by caller since last report (run totals in brackets): {PricingCallSite.StatsSinceLast()}");
-            }
-
-            decimal targetMarginAsFractionOfNLV = Cfg.TargetMarginAsFractionOfNLV.TryGetValue(underlying.Value, out targetMarginAsFractionOfNLV) ? targetMarginAsFractionOfNLV : Cfg.TargetMarginAsFractionOfNLV[CfgDefault];
-            decimal marginExcessTarget = Math.Max(0, InitialMargin() - Portfolio.TotalPortfolioValue * targetMarginAsFractionOfNLV);
-            if (marginExcessTarget > 0)
-            {
-                Log($"{Time} GetDesiredOrders: {underlying} initialMargin={InitialMargin()} exceeded by marginExcessTarget={marginExcessTarget}.");
-            }
+            // Always printed: which caller spends the pricer budget.
+            Log($"{Time} GetDesiredOrders: {underlying}. Pricing by caller since last report: {PricingCallSite.StatsSinceLast()}");
+            Log($"{Time} GetDesiredOrders: {underlying}. UtilityCache since last report: {UtilityCacheStatsSinceLast()}");
 
             var filteredSignals = batch.Signals.Where(s => s.Symbol.Underlying == underlying).ToList();
             Log($"{Time}, topic=SIGNALS, " +
@@ -1647,11 +1827,53 @@ namespace QuantConnect.Algorithm.CSharp.Core
                     $"# UpdateRequests={Transactions.UpdateRequestsUnprocessed.Count()}, " +
                     $"# CancelRequests={Transactions.CancelRequestsUnprocessed.Count()}");
         }
-
-        public double IV(Option option, decimal? price = null)
+        
+        /// <summary>
+        /// Bid and ask implied vols for one contract. Two modes, per underlying (<c>BidAskIvMode</c>):
+        ///   "invert" — solve each side of the quote. Exact; what attribution has always used.
+        ///   "vega"   — take the risk-surface σ and shift it by ∓ halfspread / vega. One greek instead of
+        ///              two full inversions (each ~19 FD solves), which is the backtest cost driver.
+        /// Attribution then decomposes PnL in surface-σ space rather than in inverted-quote space: a
+        /// labelling difference, not a PnL difference, and it falls back to inversion whenever σ or vega
+        /// is unusable.
+        /// </summary>
+        public (double Bid, double Ask) BidAskIV(Symbol symbol)
         {
-            return (price ?? 0) == 0 ? MidIV(option.Symbol) : OptionContractWrap.E(this, option, Time.Date).IV(price, MidPrice(option.Underlying.Symbol), 0.001);
+            if (symbol.SecurityType != SecurityType.Option)
+            {
+                return (0, 0);
+            }
+
+            Option option = (Option)Securities[symbol];
+            OptionContractWrap ocw = OptionContractWrap.E(this, option, Time.Date);
+            decimal midUnderlying = MidPrice(Underlying(symbol));
+
+            string mode = Cfg.BidAskIvMode != null && Cfg.BidAskIvMode.TryGetValue(Underlying(symbol).Value, out string configured) ? configured
+                : Cfg.BidAskIvMode != null && Cfg.BidAskIvMode.TryGetValue(CfgDefault, out configured) ? configured
+                : "invert";
+
+            if (string.Equals(mode, "vega", StringComparison.OrdinalIgnoreCase))
+            {
+                using (PricingCallSite.Scope("Attribution:vega"))
+                {
+                    double sigma = MidIVSsviRisk(symbol);
+                    double vega = ocw.Vega(sigma);
+                    double halfSpread = (double)(option.AskPrice - option.BidPrice) / 2.0;
+                    if (double.IsFinite(sigma) && sigma > 0 && double.IsFinite(vega) && vega > 0 && halfSpread >= 0)
+                    {
+                        double shift = halfSpread / vega;
+                        return (Math.Max(0, sigma - shift), sigma + shift);
+                    }
+                }
+            }
+
+            using (PricingCallSite.Scope("Attribution:invert"))
+            {
+                return (ocw.IV(option.BidPrice, midUnderlying, OptionContractWrap.Accuracy),
+                        ocw.IV(option.AskPrice, midUnderlying, OptionContractWrap.Accuracy));
+            }
         }
+
         public decimal InitialMargin()
         {
             if (LiveMode)
@@ -1694,7 +1916,7 @@ namespace QuantConnect.Algorithm.CSharp.Core
 
                 decimal spot = MidPrice(ticketUnderlying);
 
-                double delta = OptionContractWrap.E(this, (Option)Securities[t.Symbol], Time.Date).Delta(MidIV(t.Symbol), spot);
+                double delta = OptionContractWrap.E(this, (Option)Securities[t.Symbol], Time.Date).Delta(MidIVSsviRisk(t.Symbol), spot);
                 if (!double.IsFinite(delta)) continue;
 
                 // Group by the delta the FILL would add to the book, not by the option's delta sign:
@@ -1708,7 +1930,7 @@ namespace QuantConnect.Algorithm.CSharp.Core
             foreach (Signal s in signals)
             {
                 decimal spot = MidPrice(Underlying(s.Symbol));
-                double delta = OptionContractWrap.E(this, (Option)Securities[s.Symbol], Time.Date).Delta(MidIV(s.Symbol), spot);
+                double delta = OptionContractWrap.E(this, (Option)Securities[s.Symbol], Time.Date).Delta(MidIVSsviRisk(s.Symbol), spot);
                 // Quantity is signed on the utility order (negative for a sell), so this is the delta
                 // the fill would add to the book.
                 int deltaSign = double.IsFinite(delta) && s.UtilityOrder != null
@@ -2011,6 +2233,15 @@ namespace QuantConnect.Algorithm.CSharp.Core
 
             foreach (OrderTicket t in tickets.Where(t => t.Status != OrderStatus.Invalid && t.Symbol.SecurityType == SecurityType.Option))
             {
+                // Keep every order the CURRENT target still wants. Cancelling a working order to
+                // re-submit the same instruction is what produced the "Cannot cancel order with
+                // status: New" races and the cancel/replace churn around each target refresh.
+                if (UseThetaProfile(Underlying(t.Symbol)) &&
+                    TargetHoldings.TryGetValue(t.Symbol, out decimal target) && target != 0)
+                {
+                    decimal remaining = target - Portfolio[t.Symbol].Quantity;
+                    if (remaining != 0 && Math.Sign(t.Quantity) == Math.Sign(remaining)) continue;
+                }
                 string tag = QuickLog(new Dictionary<string, string>() { { "topic", "CANCEL" }, { "action", $"CancelOpenTickets. Canceling {t.Symbol} OCAGroup/Type: {t.OcaGroup}/{t.OcaType}. EndOfDay" } });
                 Cancel(t, tag);
             }
@@ -2024,6 +2255,13 @@ namespace QuantConnect.Algorithm.CSharp.Core
             LogRisk();
             LogPnL();
             LogOrderTickets();
+            // Sweep-pricing trial counters on the real 15-minute schedule (LogPortfolioHighLevel only
+            // runs once a day, which is why the first trial produced a single interval). Quiet unless
+            // the vega walk is enabled.
+            if (RiskScenarioHandler.SweepVegaRuns > 0)
+            {
+                Log($"{Time} {RiskScenarioHandler.LogSweepVegaStats()}");
+            }
             Log($"{Time} LogRiskSchedule. IsMarketOpen(symbolSubscribed)={IsMyMarketOpen(symbolSubscribed)}, symbolSubscribed={symbolSubscribed}");
         }
 
@@ -2042,7 +2280,7 @@ namespace QuantConnect.Algorithm.CSharp.Core
             {
                 decimal spot = MidPrice(underlying);
                 int direction = DIRECTION2NUM[orderDirection];
-                double iv = MidIV(symbol);
+                double iv = MidIVSsviRisk(symbol);
                 if (!double.IsFinite(iv))
                 {
                     Log($"{Time} IfFilledDecreasesEquityHedgeOrderSize: {symbol} MidIV is NaN/Inf. Defaulting to true.");
@@ -2064,23 +2302,6 @@ namespace QuantConnect.Algorithm.CSharp.Core
                 return true;
             }
         }
-        public bool ContractScopedForSubscription(Symbol symbol, decimal? priceUnderlying = null, decimal margin = 0m)
-        {
-            decimal midPriceUnderlying = priceUnderlying ?? MidPrice(symbol.ID.Underlying.Symbol);
-            return (midPriceUnderlying > 0
-                && symbol.ID.Date > Time + TimeSpan.FromDays(Cfg.ScopeContractMinDTE)
-                && symbol.ID.Date < Time + TimeSpan.FromDays(Cfg.ScopeContractMaxDTE)
-                && symbol.ID.OptionStyle == OptionStyle.American
-                && symbol.ID.StrikePrice >= midPriceUnderlying * (Cfg.ScopeContractStrikeOverUnderlyingMin - margin)
-                && symbol.ID.StrikePrice <= midPriceUnderlying * (Cfg.ScopeContractStrikeOverUnderlyingMax + margin)
-                //When live need to start fetching data. Unlike during backtesting cannot just subscribe and fetch past data from disk.
-                //&& IsLiquid(symbol, Cfg.ScopeContractIsLiquidDays, Resolution.Daily)
-                )
-                ||
-                (Portfolio.ContainsKey(symbol) && Portfolio[symbol].Quantity != 0)
-                || ManualOrderInstructionBySymbol.ContainsKey(symbol.Value)
-                || TargetHoldings.ContainsKey(symbol);
-        }
 
         /// <summary>
         /// Last Mile Checks
@@ -2093,12 +2314,36 @@ namespace QuantConnect.Algorithm.CSharp.Core
                 QuickLog(new Dictionary<string, string>() { { "topic", "EXECUTION.IsOrderValid" }, { "msg", $"Submitted Quantity zero. {symbol}. quantity={quantity} Stack Trace: {Environment.StackTrace}" } });
                 return false;
             }
-            ;
             // Tradable
             if (!security.IsTradable)
             {
-                QuickLog(new Dictionary<string, string>() { { "topic", "EXECUTION.IsOrderValid" }, { "msg", $"security {security} not marked tradeable. Should not be sent as signal. Not trading..." } });
-                return false;
+                // Say WHY, and repair what cannot legitimately be false. IsTradable is a plain flag set
+                // at creation from !IsInternalFeed and cleared by RemoveSecurity / universe removals;
+                // when Lean reuses the same Security object it never puts the flag back, so a contract
+                // we still hold and subscribe to stays non-tradable for the rest of the run (AMAT
+                // 2026-08-17 11:15: IsDelisted=False, IsInternalFeed=False, inSecurities=True, 2 live
+                // subscriptions, and every signal rejected). A subscribed, non-delisted security is
+                // tradable: restore the flag once per symbol, loudly, and only in that case.
+                var configs = SubscriptionManager.SubscriptionDataConfigService.GetSubscriptionDataConfigs(symbol);
+                var liveConfigs = configs.Where(c => !c.IsInternalFeed).ToList();
+                if (!security.IsDelisted && liveConfigs.Count > 0 && Securities.ContainsKey(symbol))
+                {
+                    security.IsTradable = true;
+                    if (_tradableRepairs.Add(symbol))
+                    {
+                        Log($"{Time} IsOrderValid: {symbol} had IsTradable=false with {liveConfigs.Count} live " +
+                            $"subscription(s) and no delisting - repaired to tradable (logged once per symbol).");
+                    }
+                }
+                else
+                {
+                    QuickLog(new Dictionary<string, string>() { { "topic", "EXECUTION.IsOrderValid" }, { "msg",
+                        $"security {security} not marked tradeable. Should not be sent as signal. Not trading... " +
+                        $"IsDelisted={security.IsDelisted}, IsInternalFeed={security.IsInternalFeed()}, " +
+                        $"subscriptions={configs.Count}, subscriptionIsInternalFeed={configs.Any(c => c.IsInternalFeed)}, " +
+                        $"inSecurities={Securities.ContainsKey(symbol)}, type={security.Type}" } });
+                    return false;
+                }
             }
 
             // Timing
@@ -2136,7 +2381,15 @@ namespace QuantConnect.Algorithm.CSharp.Core
             //    return false;
             //}
 
-            if (symbol.SecurityType == SecurityType.Option && !ContractScopedForSubscription(symbol) && Portfolio[symbol].Quantity == 0)
+            // Opening from flat is out of scope for the earnings book, but NOT when a theta target
+            // book asks for this contract: that book is an instruction to trade, and
+            // ContractScopedForNewPosition already admits it. Without the exception every signal in a
+            // flat (NoHoldings) run was rejected here and the contract was unsubscribed on the way out
+            // — which is also what churned the subscriptions and left stale non-tradable securities.
+            bool thetaEntry = symbol.SecurityType == SecurityType.Option
+                              && UseThetaProfile(Underlying(symbol))
+                              && TargetHoldings.ContainsKey(symbol);
+            if (symbol.SecurityType == SecurityType.Option && Portfolio[symbol].Quantity == 0 && !thetaEntry)
             {
                 QuickLog(new Dictionary<string, string> { { "topic", "EXECUTION" }, { "msg", $"contract {symbol} is not in scope. Not trading..." } });
                 RemoveOptionContract(symbol);
@@ -2338,6 +2591,7 @@ namespace QuantConnect.Algorithm.CSharp.Core
         }
         public void UpdateLimitPrice(Symbol symbol)
         {
+            PerfReprices++;
             if (!orderTickets.ContainsKey(symbol))
             {
                 return;
@@ -2378,8 +2632,19 @@ namespace QuantConnect.Algorithm.CSharp.Core
             }
             return dfltReleaseDate;
         }
+        /// <summary>True when this symbol was already priced in the current slice (and dedupe is on).</summary>
+        private bool AlreadyPricedThisSlice(Symbol symbol)
+        {
+            if (!Cfg.PriceUpdateOncePerSlice) return false;
+            if (_lastPriceUpdateSlice.TryGetValue(symbol, out DateTime last) && last == Time) return true;
+            _lastPriceUpdateSlice[symbol] = Time;
+            return false;
+        }
+
         public void UpdateLimitOrder(Option option)
         {
+            if (AlreadyPricedThisSlice(option.Symbol)) return;
+            using var _pcs = PricingCallSite.Scope("UpdateLimit");
             if (!Cfg.Ticker.Contains(option.Underlying.ToString()))
             {
                 Log($"{Time}: UpdateLimitOrder(option). Not trading {option.Underlying}. Not in ticker.");
@@ -2479,8 +2744,8 @@ namespace QuantConnect.Algorithm.CSharp.Core
             {
                 HedgingMode.FwdRealizedVolatility => (double)Securities[Underlying(symbol)].VolatilityModel.Volatility,
                 HedgingMode.HistoricalVolatility => (double)Securities[Underlying(symbol)].VolatilityModel.Volatility,
-                HedgingMode.ImpliedVolatility => MidIV(symbol),
-                HedgingMode.ImpliedVolatilitySSVI => MidIVSsvi(symbol),
+                HedgingMode.ImpliedVolatility => MidIVSsviRisk(symbol),
+                HedgingMode.ImpliedVolatilitySSVI => MidIVSsviRisk(symbol),
                 _ => throw new NotImplementedException($"HedgingMode {GetHedgingMode(symbol)} not implemented"),
             };
         }
@@ -2536,8 +2801,22 @@ namespace QuantConnect.Algorithm.CSharp.Core
         {
             decimal quantity;
             decimal deltaTotal = PfRisk.RiskByUnderlying(underlying, HedgeMetric(underlying));
-            
-            quantity = -deltaTotal;
+
+            // Hysteresis: trade back to a FRACTION of the band, not to zero. Rebalancing to zero means
+            // the next tick in the same direction breaches again immediately, and with a ~$1 fixed
+            // commission per ticket that ping-pong is the dominant hedge cost. Beta = 1 reproduces the
+            // old behaviour exactly; the default 0.5 halves the traded distance.
+            double beta = Cfg.HedgeBandBetaFor(underlying.Value);
+            if (beta > 0 && beta < 1)
+            {
+                decimal band = GammaBandThreshold(underlying);
+                decimal target = band * (decimal)beta;
+                quantity = Math.Abs(deltaTotal) <= target ? 0 : -(deltaTotal - Math.Sign(deltaTotal) * target);
+            }
+            else
+            {
+                quantity = -deltaTotal;
+            }
 
             // subtract pending Market order fills
             List<OrderTicket> tickets = orderTickets.TryGetValue(underlying, out tickets) ? tickets : new List<OrderTicket>();
@@ -2558,6 +2837,8 @@ namespace QuantConnect.Algorithm.CSharp.Core
 
         public void UpdateLimitOrder(Equity equity)
         {
+            if (AlreadyPricedThisSlice(equity.Symbol)) return;
+            using var _pcs = PricingCallSite.Scope("UpdateLimit");
             if (!Cfg.Ticker.Contains(equity.Symbol.Value))
             {
                 Log($"{Time} UpdateLimitOrderEquity: {equity.Symbol} not in ticker. Not trading...");
@@ -2720,6 +3001,30 @@ namespace QuantConnect.Algorithm.CSharp.Core
         /// </summary>
         private readonly Dictionary<Symbol, DateTime> _lastUtilityAtErrorLog = new();
 
+        /// <summary>Symbols whose IsTradable flag we already repaired (one log line each).</summary>
+        private readonly HashSet<Symbol> _tradableRepairs = new();
+
+        /// <summary>
+        /// Observes universe membership. Lean clears <see cref="Security.IsTradable"/> when a member's
+        /// subscription is removed and never restores it, and nothing logs that transition — which is
+        /// why "not marked tradeable" appeared out of nowhere. Enabled by <c>LogUniverseChanges</c>.
+        /// </summary>
+        public override void OnSecuritiesChanged(QuantConnect.Data.UniverseSelection.SecurityChanges changes)
+        {
+            base.OnSecuritiesChanged(changes);
+            if (!Cfg.LogUniverseChanges) return;
+
+            foreach (Security security in changes.RemovedSecurities)
+            {
+                Log($"{Time} Universe REMOVED {security.Symbol} (IsTradable={security.IsTradable}, " +
+                    $"delisted={security.IsDelisted}, holdings={security.Holdings.Quantity})");
+            }
+            foreach (Security security in changes.AddedSecurities)
+            {
+                Log($"{Time} Universe ADDED {security.Symbol}");
+            }
+        }
+
         /// <summary>
         /// Depth of UtilityAt() frames on this flow. UtilityAt prices a FULL utility to answer "what is
         /// this order worth at this price", and that utility's risk-scenario term prices the sweep,
@@ -2796,7 +3101,7 @@ namespace QuantConnect.Algorithm.CSharp.Core
                 absQuantity = Math.Abs(QuantityToTargetHolding(symbol));
                 // respect delta. Only up to 100 deltaUSD per 1% of stock price.
                 var ocw = OptionContractWrap.E(this, (Option)Securities[symbol], Time.Date);
-                double delta1PcUsd = ocw.DeltaXBpUSD(MidIV(symbol), 100);  // Ideally replace 100BP (1% move) with a underlying volatility derived metric
+                double delta1PcUsd = ocw.DeltaXBpUSD(MidIVSsviRisk(symbol), 100);  // Ideally replace 100BP (1% move) with a underlying volatility derived metric
                 double maxDeltaUsd = Cfg.MaxDelta100BpUSDSignalQuantity.TryGetValue(Underlying(symbol), out maxDeltaUsd) ? maxDeltaUsd : Cfg.MaxDelta100BpUSDSignalQuantity[CfgDefault];
                 decimal maxDeltaQuantity = ToDecimal(Math.Floor(Math.Abs(maxDeltaUsd / delta1PcUsd)));
 
@@ -3001,6 +3306,14 @@ namespace QuantConnect.Algorithm.CSharp.Core
             DateTime prevReleaseDate = PreviouReleaseDate(underlying);
             return Time.Date > prevReleaseDate.Date && Time.Date <= (prevReleaseDate + TimeSpan.FromDays(days)).Date;
         }
+
+        /// <summary>
+        /// True when the theta-capture profile should be used for this underlying: enabled in
+        /// config AND the name is past its release (a theta book is post-earnings carry, not an
+        /// event position). The pre-earnings vega-capture profile is the default everywhere else.
+        /// </summary>
+        public bool UseThetaProfile(Symbol underlying) =>
+            Cfg.ThetaProfileEnabled && IsAfterEarningsRelease(underlying);
 
         public bool IsReleaseDate(Symbol underlying)
         {

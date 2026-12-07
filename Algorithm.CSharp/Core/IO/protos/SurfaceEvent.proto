@@ -1,0 +1,37 @@
+syntax = "proto3";
+
+package QuantConnect.Algorithm.CSharp.Core.IO;
+
+option csharp_namespace = "QuantConnect.Algorithm.CSharp.Core.IO";
+
+
+message SurfaceTenorPb {
+
+    string tenor_dt = 1;        // expiry date, yyyy-mm-dd
+    double theta = 2;           // ATM total implied variance
+    double rho = 3;             // skew
+    double psi = 4;             // smile curvature
+    double T = 5;               // year fraction the fit used
+    double fwd = 6;             // forward the tenor was fitted against
+    int32 n = 7;                // samples used by the fit
+    repeated double sd = 8;     // [theta, rho, psi] posterior sd (kalman) / fit se (raw)
+    repeated double innov = 9;  // [d_theta, d_rho, d_psi], empty for raw
+    bool accepted = 10;         // false = gated observation, state carried forward
+}
+
+message SurfaceEventPb {
+
+    uint32 version = 1;
+    string surface_id = 2;
+    string parent_surface_id = 3;   // raw id for a kalman event, empty for raw
+    string underlying = 4;
+    string ts_snap = 5;             // ET wall clock, yyyy-mm-ddTHH:MM:SS
+    string ts_available = 6;        // ET wall clock, ts_snap + fit duration
+    double spot = 7;
+    string kind = 8;                // raw | kalman
+    string status = 9;              // ok | partial | failed | gated
+    double ssr = 10;
+    double fit_s = 11;
+    uint64 seq = 12;                // monotonic per (underlying, surface_id)
+    repeated SurfaceTenorPb tenors = 13;
+}

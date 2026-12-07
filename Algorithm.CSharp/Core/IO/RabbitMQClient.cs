@@ -366,6 +366,11 @@ namespace QuantConnect.Algorithm.CSharp.Core.IO
                     case ChannelPb.TargetPortfolio:
                     {
                         var response = ResponseTargetPortfoliosPb.Parser.ParseFrom(msg.Payload);
+                        var first = response.TargetPortfolios.Count > 0 ? response.TargetPortfolios[0] : null;
+                        _algo.Log($"RabbitMqClient: TargetPortfolio response n={response.TargetPortfolios.Count} " +
+                                  $"objective={(first?.Objective ?? 0):0.00} holdings={first?.Holdings.Count ?? 0} " +
+                                  $"equity={(first?.Equity ?? 0):0.00} totalUtility={(first?.TotalUtility ?? 0):0.00} " +
+                                  $"marginal={first?.MarginalUtility.Count ?? 0}");
                         DispatchResponse(msg.Channel, requestSentTime, response.ElapsedMs,
                             new TargetPortfoliosEventArgs(response));
                         break;

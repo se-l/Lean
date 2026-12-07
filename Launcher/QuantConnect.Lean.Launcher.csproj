@@ -59,6 +59,23 @@
     <ProjectReference Include="..\Queues\QuantConnect.Queues.csproj" />
     <ProjectReference Include="..\ToolBox\QuantConnect.ToolBox.csproj" />
   </ItemGroup>
+  <PropertyGroup>
+    <FinoRustNativeDir Condition="'$(FinoRustNativeDir)' == ''">$(MSBuildThisFileDirectory)..\..\..\FinoRust\target\release\</FinoRustNativeDir>
+  </PropertyGroup>
+  <ItemGroup>
+    <None Include="$(FinoRustNativeDir)libfinorust.so"
+          Condition="'$(OS)' != 'Windows_NT' And Exists('$(FinoRustNativeDir)libfinorust.so')">
+      <Link>libfinorust.so</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+    </None>
+    <None Include="$(FinoRustNativeDir)finorust.dll"
+          Condition="'$(OS)' == 'Windows_NT' And Exists('$(FinoRustNativeDir)finorust.dll')">
+      <Link>finorust.dll</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+    </None>
+  </ItemGroup>
   <ItemGroup>
     <None Include="..\LICENSE">
       <Pack>True</Pack>

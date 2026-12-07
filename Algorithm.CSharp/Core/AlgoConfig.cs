@@ -123,11 +123,6 @@ namespace QuantConnect.Algorithm.CSharp.Core
         public static T GetEntry<T>(Dictionary<string, T> dict, string key)
         {
             return dict.TryGetValue(key, out T value) ? value : dict[CfgDefault];
-            //if (dict.ContainsKey(key))
-            //{
-            //    return dict[key];
-            //}
-            //return dict[CfgDefault];
         }
     }
 }

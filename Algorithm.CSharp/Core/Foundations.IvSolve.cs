@@ -18,7 +18,7 @@ namespace QuantConnect.Algorithm.CSharp.Core
     /// one worker. The main thread keeps everything that mutates state: indicator fields, the IV
     /// spread SMA, and limit prices.
     ///
-    /// Only the PRICER fallback moves. The pricer-cache and feed-IV lookups stay on the main
+    /// Only the PRICER fallback moves. The feed-IV lookup stays on the main
     /// thread because they are memory reads/writes on shared maps, not round trips.
     /// </summary>
     public partial class Foundations

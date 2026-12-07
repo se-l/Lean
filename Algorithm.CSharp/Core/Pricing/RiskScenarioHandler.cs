@@ -64,6 +64,15 @@ namespace QuantConnect.Algorithm.CSharp.Core.Pricing
             // whose risk-scenario term comes straight back into this sweep; the re-entrant call has to
             // see the state and return it, not treat it as stale and build another one.
             public bool IsPricing;
+
+            // Curve memo: price/target are functions of (ivNow, ivTarget) and the frozen anchor vega.
+            // Recomputing them every second for a 30-minute linear walk is pure waste; the ratio that
+            // actually drives the quote is time-based and stays live. 0 disables the memo.
+            public DateTime LastCurveTime;
+            public decimal LastCurvePrice;
+            public decimal LastCurveTargetPrice;
+            public double LastCurveIvNow;
+            public double LastCurveIvTarget;
         }
 
         // Concurrent: the pricing path quotes contracts in parallel and ClearSweep runs on order events.
@@ -73,6 +82,28 @@ namespace QuantConnect.Algorithm.CSharp.Core.Pricing
         // Two throttles for the sweep's diagnostics: one line per contract per minute saying WHY a
         // sweep IV is missing, and one sweep-refresh trigger per equity per minute (the gate runs on
         // every slice, and the run it triggers costs a full RunSignals pass).
+        // Vega-linear sweep pricing trial: how often the approximation runs, how often it asks for a
+        // limit update, and how often the exact NPV agreed (TP) or not (FP). Logged every 15 minutes by
+        // the risk schedule so the ratio can be judged on real flow before the exact NPV is dropped.
+        internal long SweepVegaRuns, SweepVegaSuggested, SweepVegaTruePositive, SweepVegaFalsePositive;
+        private long _sweepVegaRunsLast, _sweepVegaSuggestedLast, _sweepVegaTpLast, _sweepVegaFpLast;
+
+        internal string LogSweepVegaStats()
+        {
+            long runs = SweepVegaRuns - _sweepVegaRunsLast;
+            long suggested = SweepVegaSuggested - _sweepVegaSuggestedLast;
+            long tp = SweepVegaTruePositive - _sweepVegaTpLast;
+            long fp = SweepVegaFalsePositive - _sweepVegaFpLast;
+            _sweepVegaRunsLast = SweepVegaRuns;
+            _sweepVegaSuggestedLast = SweepVegaSuggested;
+            _sweepVegaTpLast = SweepVegaTruePositive;
+            _sweepVegaFpLast = SweepVegaFalsePositive;
+            if (runs == 0) return "sweep vega: no runs in this interval";
+            double precision = suggested > 0 ? (double)tp / suggested : double.NaN;
+            return $"sweep vega: runs=#{runs} ({SweepVegaRuns}) suggested=#{suggested} ({SweepVegaSuggested}) " +
+                   $"TP=#{tp} ({SweepVegaTruePositive}) FP=#{fp} ({SweepVegaFalsePositive}) precision={(double.IsNaN(precision) ? "n/a" : precision.ToString("P1"))}";
+        }
+
         private readonly Dictionary<(Symbol, OrderDirection), DateTime> _lastSweepNullReasonLog = new();
         private readonly Dictionary<Equity, DateTime> _lastSweepRefresh = new();
         private static readonly TimeSpan SweepLogThrottle = TimeSpan.FromMinutes(1);
@@ -172,12 +203,14 @@ namespace QuantConnect.Algorithm.CSharp.Core.Pricing
         /// </summary>
         internal (decimal Price, decimal EntryPrice, decimal TargetPrice, double Ratio, double TargetIv)? SweepCurve(Option option, OrderDirection direction)
         {
+            _algo.PerfSweeps++;
+            using var _pcs = PricingCallSite.Scope("Sweep");
             var sw = Stopwatch.StartNew();
-            var (juliaCallsBefore, juliaMsBefore) = JuliaPricingClient.Snapshot();
+            var (juliaCallsBefore, juliaMsBefore) = RustPricingPool.Snapshot();
 
             var curve = ComputeSweepCurve(option, direction);
 
-            var (juliaCalls, juliaMs) = JuliaPricingClient.Delta(juliaCallsBefore, juliaMsBefore);
+            var (juliaCalls, juliaMs) = RustPricingPool.Delta(juliaCallsBefore, juliaMsBefore);
             // The clock is the first thing to look at when a sweep pays too much spread: ratio is
             // elapsed/duration, so a start time that predates the order means the clock ran without one.
             string clock = _sweeps.TryGetValue((option.Symbol, direction), out SweepState state)
@@ -207,8 +240,21 @@ namespace QuantConnect.Algorithm.CSharp.Core.Pricing
         ///
         /// The ratio is not time-only: see SweepRatio, which applies the equi-utility frontier.
         /// </summary>
+        /// <summary>Configured sweep price mode for this underlying ("npv" when unset).</summary>
+        private string SweepPriceModeFor(Symbol underlying)
+        {
+            Dictionary<string, string> modes = _algo.Cfg.SweepPriceMode;
+            if (modes == null) return "npv";
+            if (modes.TryGetValue(Underlying(underlying).Value, out string mode)) return mode;
+            return modes.TryGetValue(CfgDefault, out mode) ? mode : "npv";
+        }
+
         private (decimal Price, decimal EntryPrice, decimal TargetPrice, double Ratio, double TargetIv)? ComputeSweepCurve(Option option, OrderDirection direction)
         {
+            // Master switch. With sweeping off the price always comes from the model/placement strategy,
+            // which removes the curve computation, its NPV/greek calls and the sweep logs in one go.
+            if (!_algo.Cfg.SweepEnabled) return null;
+
             Equity equity = _algo.ToEquity(Underlying(option.Symbol));
             if (equity == null)
             {
@@ -257,13 +303,81 @@ namespace QuantConnect.Algorithm.CSharp.Core.Pricing
             double ratio = degenerate ? 0 : SweepRatio(state, option, ivTarget);
             double ivNow = state.IvStart + ratio * (ivTarget - state.IvStart);
 
-            decimal price = Npv(ivNow, option);
-            decimal targetPrice = degenerate ? state.PriceStart : Npv(ivTarget, option);
+            decimal price;
+            decimal targetPrice;
+            string sweepPriceMode = SweepPriceModeFor(option.Symbol);
+
+            // Curve memo. The sweep is a 30-minute walk: within a couple of seconds the target IV and the
+            // ratio barely move, yet every quote rebuilt both NPVs (56k curves in the AMAT run). Reuse the
+            // last curve when it is fresh AND the IVs have not moved more than SweepMemoIvTolerance.
+            double memoMs = _algo.Cfg.SweepMemoMs;
+            if (memoMs > 0 && state.LastCurveTime != default)
+            {
+                double ageMs = (_algo.Time - state.LastCurveTime).TotalMilliseconds;
+                double ivDrift = Math.Max(Math.Abs(ivNow - state.LastCurveIvNow), Math.Abs(ivTarget - state.LastCurveIvTarget));
+                if (ageMs >= 0 && ageMs < memoMs && ivDrift < _algo.Cfg.SweepMemoIvTolerance)
+                {
+                    return (state.LastCurvePrice, state.PriceStart, state.LastCurveTargetPrice, ratio, ivTarget);
+                }
+            }
+
+            if (string.Equals(sweepPriceMode, "npv", StringComparison.OrdinalIgnoreCase))
+            {
+                price = Npv(ivNow, option);
+                targetPrice = degenerate ? state.PriceStart : Npv(ivTarget, option);
+            }
+            else
+            {
+                // Vega-linear walk: the sweep moves IV, and price moves ~vega per vol point. The anchor
+                // vega is frozen with the anchor, so a whole curve costs ONE greek instead of two NPVs.
+                // In shadow mode the exact NPV is still run whenever the approximation would ask for a
+                // limit update, which is what makes TP/FP measurable before the exact solve is dropped.
+                double vegaAnchor = OptionContractWrap.E(_algo, option, _algo.Time.Date).Vega(state.IvStart);
+                if (!double.IsFinite(vegaAnchor) || vegaAnchor <= 0)
+                {
+                    price = Npv(ivNow, option);
+                    targetPrice = degenerate ? state.PriceStart : Npv(ivTarget, option);
+                }
+                else
+                {
+                    SweepVegaRuns++;
+                    price = state.PriceStart + (decimal)(vegaAnchor * (ivNow - state.IvStart));
+                    targetPrice = degenerate ? state.PriceStart : state.PriceStart + (decimal)(vegaAnchor * (ivTarget - state.IvStart));
+
+                    if (string.Equals(sweepPriceMode, "vega-shadow", StringComparison.OrdinalIgnoreCase))
+                    {
+                        OrderTicket? ticket = LiveTicket(option.Symbol);
+                        decimal ticketPrice = ticket?.Get(OrderField.LimitPrice) ?? 0m;
+                        decimal tickSize = _algo.TickSize(option.Symbol);
+                        if (ticketPrice > 0 && Math.Abs(price - ticketPrice) >= tickSize)
+                        {
+                            SweepVegaSuggested++;
+                            decimal exact = Npv(ivNow, option);
+                            if (exact > 0 && Math.Abs(exact - ticketPrice) >= tickSize)
+                            {
+                                SweepVegaTruePositive++;
+                            }
+                            else
+                            {
+                                SweepVegaFalsePositive++;
+                            }
+                            // The decision still uses the exact price while we are only measuring.
+                            if (exact > 0) price = exact;
+                        }
+                    }
+                }
+            }
             if (price <= 0 || targetPrice <= 0)
             {
                 LogSweepNullReason(option, direction, $"the sweep IV does not price (ivNow={ivNow:0.000}, ivTarget={ivTarget:0.000})");
                 return null;
             }
+
+            state.LastCurveTime = _algo.Time;
+            state.LastCurvePrice = price;
+            state.LastCurveTargetPrice = targetPrice;
+            state.LastCurveIvNow = ivNow;
+            state.LastCurveIvTarget = ivTarget;
 
             return (price, state.PriceStart, targetPrice, ratio, ivTarget);
         }
@@ -446,7 +560,7 @@ namespace QuantConnect.Algorithm.CSharp.Core.Pricing
         }
 
         private double Iv(decimal price, Option option) =>
-            OptionContractWrap.E(_algo, option, _algo.Time.Date).IV(price, _algo.MidPrice(Underlying(option.Symbol)), 0.001);
+            OptionContractWrap.E(_algo, option, _algo.Time.Date).IV(price, _algo.MidPrice(Underlying(option.Symbol)), OptionContractWrap.Accuracy);
 
         /// <summary>Vega for this contract on this bar - one pricer call per bar, reused by every quote.</summary>
         private double VegaForBar(Symbol symbol)

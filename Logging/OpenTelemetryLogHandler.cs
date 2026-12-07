@@ -99,7 +99,7 @@ namespace QuantConnect.Logging
         private static string _configuredEndpoint;
         private static string _configuredMetricsEndpoint;
         private static bool? _configuredEnabled;
-        private static string RunId = "";
+        public static string RunId { get; private set; } = "";
         private static string RunMode = "";
 
         // Identity: resolved once. Mirrors Fino.jl's src/shared/Log.jl so both stacks are filters
@@ -265,8 +265,14 @@ namespace QuantConnect.Logging
         /// components, latency, counts — where a log record per sample would be both bulky and
         /// awkward to query. Attributes carry the dimensions (underlying, symbol, side).
         /// </summary>
+        /// <summary>
+        /// Emit one gauge sample. `ts` is the event's own clock: a backtest must pass the
+        /// simulated time, otherwise every sample is stamped at export (wall clock) and the
+        /// series cannot be replayed against backtest time.
+        /// </summary>
         public static void Metric(string name, double value,
-                                  IEnumerable<KeyValuePair<string, object>> attributes = null)
+                                  IEnumerable<KeyValuePair<string, object>> attributes = null,
+                                  DateTime? ts = null)
         {
             var live = _live;
             if (live == null || string.IsNullOrEmpty(name) || double.IsNaN(value) || double.IsInfinity(value)) return;
@@ -281,7 +287,7 @@ namespace QuantConnect.Logging
                 }
                 attrs = list.Count == 0 ? null : list.ToArray();
             }
-            live.EnqueueMetric(name, value, attrs);
+            live.EnqueueMetric(name, value, attrs, ts);
         }
 
         public static ILogHandler TryCreate()
@@ -466,7 +472,8 @@ namespace QuantConnect.Logging
             _queue.Enqueue(new Entry((now.Ticks - UnixEpochTicks) * 100, severityNumber, severityText, text, attributes));
         }
 
-        private void EnqueueMetric(string name, double value, KeyValuePair<string, object>[] attributes)
+        private void EnqueueMetric(string name, double value, KeyValuePair<string, object>[] attributes,
+                                   DateTime? ts = null)
         {
             if (Volatile.Read(ref _disposed) != 0) return;
 
@@ -477,8 +484,8 @@ namespace QuantConnect.Logging
                 return;
             }
 
-            var now = DateTime.UtcNow;
-            _metricQueue.Enqueue(new MetricEntry((now.Ticks - UnixEpochTicks) * 100, name, value, attributes));
+            var at = (ts ?? DateTime.UtcNow).ToUniversalTime();
+            _metricQueue.Enqueue(new MetricEntry((at.Ticks - UnixEpochTicks) * 100, name, value, attributes));
         }
 
         private List<MetricEntry> CollectMetrics(int max)

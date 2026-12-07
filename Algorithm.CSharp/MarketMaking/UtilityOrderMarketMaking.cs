@@ -25,9 +25,7 @@ namespace QuantConnect.Algorithm.CSharp.Core.Risk
             get =>
             // PV based
             //UtilityProfitSpread +
-            UtilityManualOrderInstructions +
-            UtlityVegaMispricedIVUntilExpiry +  // IV at expiry incorrectly assumed to be RV.                
-            UtilityDontSellBodyBuyWings +
+            UtilityManualOrderInstructions +                
 
             //UtilityTheta +  // double counting any value that's already included in the vega utils?
             // IntradayVolatilityRisk + Needs more research and calibration
@@ -37,7 +35,6 @@ namespace QuantConnect.Algorithm.CSharp.Core.Risk
             // ES based to be refactored
             UtilityRiskExpiry +  // Coz Theta impact somehow too small. Should make dependent on how much OTM. Just use delta. An optimization given there are many other terms to choose from.                
             UtilityGamma +
-            UtilityDontLongLowDelta +
             UtilityEquityPosition +  // essentially there is a hedging inefficieny. Whatever net delta I hold after options, can multiply by such a factor.
 
             // Utils need to naturally flow into hedging scenarios. E.g.: short 10 call => short puts to arrive at 0 delta. Or short IV a very low gamma => calendar spread

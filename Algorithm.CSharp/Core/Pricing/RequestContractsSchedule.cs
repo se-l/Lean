@@ -57,13 +57,21 @@ namespace QuantConnect.Algorithm.CSharp.Core.Pricing
         private void SetSchedules()
         {
             List<RequestContractsScheduleCfg> cfgSchedules = _algo.Cfg.RequestContractsSchedules.TryGetValue(Underlying.Symbol.Value, out cfgSchedules) ? cfgSchedules : _algo.Cfg.RequestContractsSchedules[CfgDefault];
-            if (!_algo.LiveMode)
+            // A negative value means "do not override": the schedules' own NMaximum stands, so the
+            // backtest builds the book gradually (the solver is asked for a growing contract count
+            // and caps at the margin budget) instead of jumping straight to one fixed number. It was
+            // overwriting every schedule unconditionally, which is what flattened the condor.
+            if (!_algo.LiveMode && _algo.Cfg.RequestContractsSchedulesBacktestNMaximum >= 0)
             {
                 foreach (RequestContractsScheduleCfg schedule in  cfgSchedules)
                 {
                     schedule.NMaximum = _algo.Cfg.RequestContractsSchedulesBacktestNMaximum;
                 }
                 _algo.Log($"SetSchedules(): BacktestMode. Override NMaximum for all schedules to {_algo.Cfg.RequestContractsSchedulesBacktestNMaximum}");
+            }
+            else if (!_algo.LiveMode)
+            {
+                _algo.Log($"SetSchedules(): BacktestMode. NMaximum override disabled ({_algo.Cfg.RequestContractsSchedulesBacktestNMaximum}) — schedules respected");
             }
             _schedules = cfgSchedules.Select(s => new RequestContractsSchedule(s, _algo, Underlying.Symbol)).ToList();
         }

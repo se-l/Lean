@@ -137,6 +137,18 @@ namespace QuantConnect.Algorithm.CSharp.Core
             string symbol = e.Symbol.ToString();
             Order order = Transactions.GetOrderById(e.OrderId);
 
+            // Expiry clearing emits a Filled order event for a contract whose tenor is already behind
+            // the surface: calibration on the session after expiry only carries tenors >= its calc
+            // date. Ask the surface whether it covers this contract instead of indexing it — an
+            // uncovered tenor is "no IV", not a runtime error that kills the backtest.
+            double? ivMidSsvi = null;
+            if (e.Symbol.SecurityType == SecurityType.Option &&
+                IvSurfaceSsviExecution.TryGetValue(equity, out var ivSurface) &&
+                ivSurface.TryGetIV((Option)security, out double iv))
+            {
+                ivMidSsvi = iv;
+            }
+
             string tag = Humanize(new Dictionary<string, string>
             {
                 { "ts", Time.ToString() },
@@ -155,11 +167,15 @@ namespace QuantConnect.Algorithm.CSharp.Core
                 { "PriceUnderlying", e.Symbol.SecurityType == SecurityType.Option ? ((Option)Securities[e.Symbol]).Underlying.Price.ToString() : "" },
                 { "BestBid", security.BidPrice.ToString() },
                 { "BestAsk", security.AskPrice.ToString() },
-                { "Delta2Mid", (e.Quantity > 0 ? MidPrice(symbol) - e.LimitPrice : e.LimitPrice - MidPrice(symbol)).ToString() },
+                // Measure the FILL against mid, not the limit: with a mid-fill model the old
+                // expression still reported (mid - limit) and looked like an adverse fill.
+                { "Delta2Mid", (e.Quantity > 0
+                        ? MidPrice(symbol) - (e.Status == OrderStatus.Filled ? e.FillPrice : e.LimitPrice)
+                        : (e.Status == OrderStatus.Filled ? e.FillPrice : e.LimitPrice) - MidPrice(symbol)).ToString() },
                 { "IVPrice", e.Symbol.SecurityType == SecurityType.Option ? Math.Round(OptionContractWrap.E(this, (Option)Securities[e.Symbol], Time.Date).IV(e.Status == OrderStatus.Filled ? e.FillPrice : e.LimitPrice, MidPrice(underlying), 0.001), 3).ToString() : "" },
                 { "IVBid", e.Symbol.SecurityType == SecurityType.Option ? Math.Round(OptionContractWrap.E(this, (Option)Securities[e.Symbol], Time.Date).IV(Securities[e.Symbol].BidPrice, MidPrice(underlying), 0.001), 3).ToString() : "" },
                 { "IVAsk", e.Symbol.SecurityType == SecurityType.Option ? Math.Round(OptionContractWrap.E(this, (Option)Securities[e.Symbol], Time.Date).IV(Securities[e.Symbol].AskPrice, MidPrice(underlying), 0.001), 3).ToString() : "" },
-                { "IVMidSSVI", e.Symbol.SecurityType == SecurityType.Option ? IvSurfaceSsviExecution[equity].IV((Option)Securities[symbol]).ToString() : "" },
+                { "IVMidSSVI", ivMidSsvi.HasValue ? Math.Round(ivMidSsvi.Value, 3).ToString() : "" },
             });
             Log(tag);
 
@@ -171,7 +187,8 @@ namespace QuantConnect.Algorithm.CSharp.Core
         }
 
         public string LogRisk(Symbol symbol = null)
-        {            
+        {
+            using var _pcs = QuantConnect.Algorithm.CSharp.Core.Pricing.PricingCallSite.Scope("RiskLog");            
             var symbols = symbol == null ? equities : new HashSet<Symbol> { symbol };
             List<string> tagLines = new()
             {
@@ -185,6 +202,14 @@ namespace QuantConnect.Algorithm.CSharp.Core
                 { "PriceUnderlying", $"{MidPrice(Underlying(_sym))}" },
             };
                 var d2 = PfRisk.ToDict(_sym).ToDictionary(x => x.Key, x => Math.Round(x.Value, 3).ToString());
+                // Attribution next to the level, so the two can be compared directly: PnLTheta is the
+                // theta P&L accumulated over the interval since the previous snapshot, ThetaTotal is
+                // dollars per calendar day. PnLTheta should be ~ ThetaTotal * dT_days; a 100x or 365x
+                // gap here is a unit bug, not a quiet market.
+                double pnlTheta = Positions.Values
+                    .Where(p => p.UnderlyingSymbol == _sym && p.Quantity != 0)
+                    .Sum(p => p.PnLExplain.PnLTheta);
+                d2["PnLTheta"] = Math.Round(pnlTheta, 3).ToString();
                 tagLines.Add(Humanize(d1.Union(d2)));
             }
             string tag = string.Join(", ", tagLines);

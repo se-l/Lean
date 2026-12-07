@@ -85,18 +85,18 @@ namespace QuantConnect.Algorithm.CSharp.Core.Risk
         }
         private void Snap()
         {
+            using var _pcs = PricingCallSite.Scope("Attribution");
             HistoricalVolatility = (double)_algo.Securities[UnderlyingSymbol].VolatilityModel.Volatility;
             if (SecurityType == SecurityType.Option)
             {
-                var ocw = OptionContractWrap.E(_algo, (Option)Security, Ts0.Date);
-                IVBid0 = ocw.IV(Bid0, Mid0Underlying, OptionContractWrap.Accuracy);
-                IVAsk0 = ocw.IV(Ask0, Mid0Underlying, OptionContractWrap.Accuracy);
+                // Bid/ask IV through the resolver: "invert" (exact) or "vega" (surface σ ∓ halfspread/vega).
+                (IVBid0, IVAsk0) = _algo.BidAskIV(Symbol);
             }
             else
             {
                 IVBid0 = IVAsk0 = 0;
             }            
-            _ = Greeks;
+            // Greeks are lazy: a snapshot that nobody asks for greeks must not price the whole surface.
             SurfaceIVdS = (decimal)(_algo.IvSurfaceSsviRisk[Equity].IVdS(Symbol) ?? 0);
         }
     }

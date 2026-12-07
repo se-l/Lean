@@ -25,21 +25,32 @@ namespace QuantConnect.Algorithm.CSharp.Core
         public int VolatilityPeriodDays { get; set; }
 
         /// <summary>
-        /// How many target portfolios per underlying are kept after a response: the best by
-        /// objective (maxObjective), the rest dropped. Live-tunable over the config channel.
+        /// How many target portfolios per underlying are asked for (sent as the proto
+        /// <c>NPortfolios</c> field) and kept after a response: the best by objective
+        /// (maxObjective), the rest dropped. Live-tunable over the config channel.
         /// </summary>
         public int MaxTargetPortfolios { get; set; } = 10;
-        public decimal ScopeContractStrikeOverUnderlyingMax { get; set; }
-        public decimal ScopeContractStrikeOverUnderlyingMin { get; set; }
-        public int ScopeContractMinDTE { get; set; }
-
         /// <summary>
         /// Minimum days to expiration for CLOSING a position on the target-holdings path (post-release
         /// buy-backs and sells). -1 disables the gate entirely. Per underlying, "_" is the default:
         /// { "_": 7, "AMAT": -1 }. Was hardcoded to 7 in UtilityOrderEarnings.GetUtilityTargetHoldings.
         /// </summary>
+        /// <summary>
+        /// Initial-margin budget for the theta-capture profile, USD. Per underlying, "_" is the
+        /// default: { "_": 10000, "AMAT": 7500 }. Consumed by the IBKR/OCC TIMS initial-margin
+        /// constraint in the solver (initial = 110 % of maintenance).
+        /// </summary>
+        public Dictionary<string, double> ThetaMarginBudget { get; set; } = new Dictionary<string, double>();
+
+        /// <summary>
+        /// Gross option-lot budget sent to the theta-capture solver. Theta is a post-earnings book
+        /// and does not use the earnings RequestContracts schedule (whose windows are anchored to
+        /// the next release); this is its own size lever. Per-underlying overrides can be added
+        /// later if needed.
+        /// </summary>
+        public int ThetaTargetContracts { get; set; } = 40;
+
         public Dictionary<string, int> MinDteClosePosition { get; set; }
-        public int ScopeContractMaxDTE { get; set; }
         public Dictionary<string, DiscountParams> DiscountParams { get; set; }
         public decimal RiskLimitEODDelta100BpUSDTotalLong { get; set; }
         public decimal RiskLimitEODDelta100BpUSDTotalShort { get; set; }
@@ -50,7 +61,6 @@ namespace QuantConnect.Algorithm.CSharp.Core
         public Dictionary<string, decimal> TrailingHedgePct { get; set; }
         public Dictionary<string, decimal> MaxOptionOrderQuantity { get; set; }
         public Dictionary<string, decimal> TargetMaxEquityPositionUSD { get; set; }
-        public Dictionary<string, decimal> TargetMarginAsFractionOfNLV { get; set; }
         public Dictionary<string, double> MarginUtilScaleFactor { get; set; }
         public int MinSubmitRequestsUnprocessedBlockingSubmit { get; set; }
         public int MinCancelRequestsUnprocessedBlockingSubmit { get; set; }
@@ -58,10 +68,7 @@ namespace QuantConnect.Algorithm.CSharp.Core
         //public decimal PeggedToStockDeltaRangeOffsetFactor { get => 0.05; set; } -> 0.05
         //public decimal MinimumIVOffsetBeforeUpdatingPeggedOptionOrder { get; set; }  -> 0.003
         public Dictionary<string, int> HedgingMode { get; set; }
-        public Dictionary<string, bool> UpcomingEventLongIV { get; set; }
-        public Dictionary<string, int> UpcomingEventCalendarSpreadStartDaysPrior { get; set; }
         public decimal EquityShortingRate { get; set; }
-        public decimal DiscountRatePortfolioCAGR { get; set; }
         public decimal DiscountRateMarket { get; set; }
         public Dictionary<string, double> MinUtility { get; set; }
         public Dictionary<string, Dictionary<string, List<double>>> DeltaAdjustmentParameters { get; set; }
@@ -79,10 +86,19 @@ namespace QuantConnect.Algorithm.CSharp.Core
         public double BufferIntraSpreadRatioSpreadThreshold {  get; set; }
         public int BufferIntraSpreadWaitingPeriodSeconds {  get; set; }
         public bool BufferIntraSpreadQuotes {  get; set; }
-        
-        public int RequestContractsSchedulesBacktestNMaximum;
-        public Dictionary<string, List<RequestContractsScheduleCfg>> RequestContractsSchedules;
+        public int RequestContractsSchedulesBacktestNMaximum { get; set; }
+        public Dictionary<string, List<RequestContractsScheduleCfg>> RequestContractsSchedules { get; set; }
         public int MinutesBeforeMarketCloseHedgeDeltaFlat { get; set; }
+
+        /// <summary>
+        /// Minutes before the regular open at which the pre-market delta hedge runs — 15 puts it at
+        /// 09:15. The same value is used as the market-open guard's offset
+        /// (IsMyMarketOpen(symbol, -this)), so hedging is permitted from that minute; without it every
+        /// hedge path returns early until 09:30 and the opening move is carried naked.
+        /// Set 0 to disable the pre-market hedge.
+        /// </summary>
+        public int MinutesBeforeMarketOpenHedgeDeltaFlat { get; set; } = 15;
+
         public int MinutesAfterOpenMMWindowStarts { get; set; }
         public int MinutesBeforeCloseMMWindowEnds { get; set; }
         public int MinutesBeforeCloseHedgeToAcrossDs { get; set; }
@@ -102,6 +118,152 @@ namespace QuantConnect.Algorithm.CSharp.Core
         /// </summary>
         public Dictionary<string, int> EquityHedgePricingMode { get; set; }
 
+        /// <summary>Band shape for equity delta hedging: "intercept" (intercept + |Gamma| factor, the
+        /// historical rule) or "gamma" (width = expected delta drift over the rehedge horizon). Per
+        /// underlying, "_" is the default; the gamma mode needs the three knobs below.
+        /// </summary>
+        /// <summary>Per-slice price-update dedupe: an equity quote tick reprices every option ticket of
+        /// that underlying, and several ticks share one slice. One repricing per contract per slice is
+        /// enough (quotes do not change within a slice) and removes most of the backtest's cost.</summary>
+        public bool PriceUpdateOncePerSlice { get; set; } = true;
+
+        /// <summary>Emit PERF lines with section timings and call counters. Diagnostic only.</summary>
+        public bool PerfProfile { get; set; }
+
+        /// <summary>
+        /// Bracket the IV bisection around the surface vol instead of [1e-4, 5.0]. OFF by default: a
+        /// bracket that does not contain the root used to return its edge silently (a 0.25-vol price
+        /// solved in [0.05, 0.10] came back as 0.10). The solver now detects that and re-solves wide, so
+        /// enabling this is safe — but it is a speed knob, not a correctness one, and it stays opt-in.
+        /// </summary>
+        public bool IvBracketFromSurface { get; set; }
+
+        /// <summary>Half-width of that bracket, as a fraction of the surface vol (0.5 = [0.5σ, 1.5σ]).</summary>
+        public double IvBracketFraction { get; set; } = 0.5;
+
+        /// <summary>
+        /// How bid/ask IVs are resolved: "invert" (price -> IV, the attribution-grade exact path) or
+        /// "vega" (σ_surface ∓ halfspread/vega, one greek instead of a solve). Intended for backtests.
+        /// </summary>
+        public Dictionary<string, string> BidAskIvMode { get; set; }
+
+        /// <summary>Only slices at or above this body time are logged when PerfProfile is on. A line per
+        /// slice is itself expensive (73k lines on one AMAT backtest, and the OTel log queue saturated).</summary>
+        public double PerfProfileMinMs { get; set; } = 25.0;
+
+        /// <summary>
+        /// Greeks a GREEKS batch request asks for: "delta,gamma,theta,vega" (default) or "all". Every
+        /// entry is a separate finite-difference solve on the pricer, so this is the main lever on pricer
+        /// CPU. Greeks left out return NaN and fall back to the single-greek call where a caller needs them.
+        /// </summary>
+        public string PricerGreekMask { get; set; } = "delta,gamma,theta,vega";
+
+        /// <summary>
+        /// Sweep pricing: "npv" (exact, two FD solves per curve), "vega-shadow" (vega walk, exact NPV run
+        /// only when the approximation would ask for a limit update — TP/FP logged every 15 min) or
+        /// "vega" (no confirmation). Per underlying, "_" is the default.
+        /// </summary>
+        public Dictionary<string, string> SweepPriceMode { get; set; }
+
+        /// <summary>
+        /// Order placement strategy per underlying: "sweep" (production price pipeline) or "test"
+        /// (fixed fraction of the spread, no surface/sweep/buffer/IV). Forked once in GetQuote.
+        /// </summary>
+        public Dictionary<string, string> OrderPlacement { get; set; }
+
+        /// <summary>Test placement: buy price = bid + this fraction of the spread (0.6 = mid + 0.1·spread).</summary>
+        public double TestPlacementBuySpreadFraction { get; set; } = 0.5;
+
+        /// <summary>Test placement: sell price = bid + this fraction of the spread (0.4 = mid − 0.1·spread).</summary>
+        public double TestPlacementSellSpreadFraction { get; set; } = 0.5;
+
+        /// <summary>Fill model for options in backtests: "vega" (probabilistic) or "theta-test" (delayed, fixed price).</summary>
+        public string FillModelMode { get; set; } = "vega";
+
+        /// <summary>Mean fill delay in seconds for the "theta-test" fill model (memoryless, per quote).</summary>
+        public double FillDelaySeconds { get; set; } = 30.0;
+
+        /// <summary>Exponent on the crossed-spread fraction in the theta-test fill hazard (1 = linear).</summary>
+        public double FillSpreadExponent { get; set; } = 1.0;
+
+        /// <summary>
+        /// Snapshot the full greek set for PnL attribution. False (default) keeps GreekPlus.Snap to the
+        /// batch mask (delta/gamma/theta/vega) and the higher-order attribution terms read zero.
+        /// </summary>
+        public bool PnLExplainGreeks { get; set; }
+
+        /// <summary>
+        /// Backtest only: request a target portfolio from Mind only while the underlying's book is EMPTY,
+        /// and only from the schedule. The fill path (_OnOptionFill_) and the 0.5%-move path stop
+        /// requesting, which removes one round trip per fill without changing what the book says.
+        /// </summary>
+        public bool BacktestRequestPortfolioOnEmptyTargetPortfolioAndScheduleOnly { get; set; }
+
+        /// <summary>
+        /// Backtest request rule, schedule-driven: ask Mind on every scheduled fetch (SOD and
+        /// pre-close) regardless of whether a book already exists. That is the recalibration the
+        /// theta profile is built around — the older flag stops requesting as soon as a book exists,
+        /// which leaves one solve for the whole run and lets the Lean-side loop drift the book.
+        /// Non-scheduled requests stay suppressed in backtest.
+        /// </summary>
+        public bool BacktestRequestPortfolioOnScheduleOnly { get; set; }
+
+        /// <summary>
+        /// Corner and wing width as quantiles of the underlying's gap distribution, plus the lookback
+        /// used to measure it. Sent on both the target-portfolio and the stress-test request so the
+        /// book's constraints and the EOD hedge are described at the same shock distance. No per-name
+        /// percentages: the barriers move as the market's gap distribution moves.
+        /// </summary>
+        public double ThetaCornerSigma { get; set; } = 2.0;
+        public double ThetaWingSigma { get; set; } = 3.0;
+        public int ThetaGapWindowDays { get; set; } = 90;
+
+        /// <summary>
+        /// Reconcile the local moneyness replica against the RPC on first use per (ticker, day). Backtest
+        /// only (forced off live). A mismatch commits the day to one path and is logged once.
+        /// </summary>
+        public bool MoneynessForwardReconcile { get; set; } = true;
+
+        /// <summary>On a moneyness mismatch, commit the day to the RPC (true) or to the local replica (false).</summary>
+        public bool MoneynessForwardUseRpcOnMismatch { get; set; }
+
+        /// <summary>Log every universe membership change (added/removed securities). Diagnostic.</summary>
+        public bool LogUniverseChanges { get; set; }
+
+        /// <summary>Master switch for the sweep. False = price always comes from the model/placement strategy.</summary>
+        public bool SweepEnabled { get; set; } = true;
+
+        /// <summary>Reuse the last sweep curve while it is this fresh (ms). 0 = recompute every quote.</summary>
+        public double SweepMemoMs { get; set; }
+
+        /// <summary>Reuse is only valid while both IVs stay within this absolute band (default 2 vol pts).</summary>
+        public double SweepMemoIvTolerance { get; set; } = 0.02;
+
+        public Dictionary<string, string> HedgeBandMode { get; set; }
+
+        /// <summary>Rehedge horizon in minutes for HedgeBandMode=gamma: how long you expect to hold a hedge
+        /// before the drift term earns another trade. Longer = fewer, larger hedges.</summary>
+        public Dictionary<string, double> HedgeBandHorizonMinutes { get; set; }
+
+        /// <summary>Fraction of the band the hedge lands on (1 = to the edge, 0.5 = halfway back to flat).
+        /// Below 1 is what stops the next tick in the same direction from breaching again.</summary>
+        public Dictionary<string, double> HedgeBandBeta { get; set; }
+
+        public string HedgeBandModeFor(string ticker) =>
+            HedgeBandMode != null && HedgeBandMode.TryGetValue(ticker, out string mode) ? mode
+            : HedgeBandMode != null && HedgeBandMode.TryGetValue(CfgDefault, out mode) ? mode
+            : "intercept";
+
+        public double HedgeBandHorizonMinutesFor(string ticker) =>
+            HedgeBandHorizonMinutes != null && HedgeBandHorizonMinutes.TryGetValue(ticker, out double h) ? h
+            : HedgeBandHorizonMinutes != null && HedgeBandHorizonMinutes.TryGetValue(CfgDefault, out h) ? h
+            : 30.0;
+
+        public double HedgeBandBetaFor(string ticker) =>
+            HedgeBandBeta != null && HedgeBandBeta.TryGetValue(ticker, out double b) ? b
+            : HedgeBandBeta != null && HedgeBandBeta.TryGetValue(CfgDefault, out b) ? b
+            : 0.5;
+
         /// <summary>
         /// Emit every utility component as an OTLP gauge. Replaces the per-underlying
         /// UtilityOrder.csv dump; switch off if the metric volume is too high.
@@ -120,12 +282,20 @@ namespace QuantConnect.Algorithm.CSharp.Core
         public string DeltaHedgeSkewTerm { get; set; } = "surface";
 
         /// <summary>
-        /// Multiplier on the smile term. 1 = the surface's own dσ/dS. The fitted surface is parameterised
-        /// in k = ln(K/F), so its spot derivative is the sticky-moneyness slope; the empirical spot/vol
-        /// relation (leverage) can carry the opposite sign. Use -1 / a smaller magnitude to calibrate the
-        /// term against hedge PnL without a rebuild.
+        /// Multiplier on the smile term. 0 = the surface's own dσ/dS. The fitted surface is parameterised
+        /// 0
+        /// • assumption: sticky moneyness
+        /// • meaning: BS delta + full smile term
+        /// 
+        /// 1
+        /// • assumption: sticky strike
+        /// • meaning: BS delta, no correction
+        /// 
+        /// >1
+        /// • assumption: leverage beyond translation
+        /// • meaning: correction flips sign
         /// </summary>
-        public decimal DeltaHedgeSkewScale { get; set; } = 1.0m;
+        public decimal DeltaHedgeSkewLambda { get; set; } = 0.0m;
 
         /// <summary>Utility orders are reused per (contract, quantity, spot bucket, iv bucket, portfolio version).</summary>
         public bool UtilityCacheEnabled { get; set; } = true;
@@ -147,7 +317,7 @@ namespace QuantConnect.Algorithm.CSharp.Core
         /// simulation time, so a slow or paced machine does not silently drop signals. A batch past
         /// this age is dropped, never applied.
         /// </summary>
-        public int MaxSignalBatchAgeMs { get; set; } = 5_000;
+        public int MaxSignalBatchAgeMs { get; set; } = 120_000;
 
         /// <summary>
         /// Submission watchdog warn threshold, seconds. A request that is merely queued reads
@@ -164,5 +334,15 @@ namespace QuantConnect.Algorithm.CSharp.Core
         /// well below Lean's own 15-minute unprocessed-request runtime error.
         /// </summary>
         public int OrderSubmissionCancelSeconds { get; set; } = 120;
+        /// <summary>
+        /// Enable the post-earnings THETA-CAPTURE target-portfolio profile. When true, names that
+        /// are past their release (and before the next release's prep window) request
+        /// <c>ProfilePb.ThetaCapture</c> and apply the returned book instead of flattening.
+        /// The pre-earnings vega-capture profile is unaffected.
+        /// </summary>
+        public bool ThetaProfileEnabled { get; set; }
+        public Dictionary<string, List<int>> RequestTargetPortfolioOnMinAfterOpen { get; set; }
+        public Dictionary<string, decimal> UnderlyingMovedX2RequestTargetPortfolio { get; set; }
+        public Dictionary<string, decimal> UnderlyingMovedX2CheckDeltaRiskExceedingBand { get; set; }
     }
 }

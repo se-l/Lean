@@ -42,6 +42,25 @@ namespace QuantConnect.Brokerages.Backtesting
         // time loop
         private bool _needsScan;
         private DateTime _nextOptionAssignmentTime;
+
+        /// <summary>
+        /// Time of day at which option contracts that have passed their expiry are settled,
+        /// one pass per day. Configurable via `option-expiry-settlement-time-of-day` (default 01:00).
+        ///
+        /// It used to be the whole-hour grid of <see cref="_nextOptionAssignmentTime"/>, which put a
+        /// Friday expiry into the FIRST scan after the weekend — 09:00:00 Monday, i.e. inside the
+        /// opening minute, six minutes before the pre-market hedge. Settling that late is also what
+        /// made the delivered shares appear mid-spike (CRWD 2026-06-22). OCC assigns overnight, so a
+        /// single post-expiry pass is both closer to reality and free of that race.
+        ///
+        /// Note a backtest only advances time on a data slice: there are no slices between Friday
+        /// 16:00 and Monday 04:00, so a Friday expiry settles at the first slice at/after 01:00 —
+        /// 04:00 Monday, still hours before the open.
+        /// </summary>
+        private static readonly TimeSpan OptionExpirySettlementTimeOfDay =
+            TimeSpan.Parse(QuantConnect.Configuration.Config.Get("option-expiry-settlement-time-of-day", "01:00"), System.Globalization.CultureInfo.InvariantCulture);
+
+        private DateTime _nextOptionExpirySettlementTime = DateTime.MinValue;
         private readonly ConcurrentDictionary<int, Order> _pending;
         private readonly object _needsScanLock = new object();
         private readonly HashSet<Symbol> _pendingOptionAssignments = new HashSet<Symbol>();
@@ -469,16 +488,53 @@ namespace QuantConnect.Brokerages.Backtesting
         }
 
         /// <summary>
+        /// Settles every option holding whose contract is already past its expiry, once a day at
+        /// <see cref="OptionExpirySettlementTimeOfDay"/>. Covers long and short: the notification
+        /// lands in BrokerageTransactionHandler.HandleOptionNotification, whose expired branch turns
+        /// it into an OptionExerciseOrder and runs the security's IOptionExerciseModel (option leg at
+        /// 0 plus physical delivery at the strike). Nothing else in the engine settles an expiry.
+        /// </summary>
+        private void ProcessExpiredOptionSettlements()
+        {
+            if (Algorithm.UtcTime < _nextOptionExpirySettlementTime) return;
+
+            var settlementTime = Algorithm.UtcTime.Date + OptionExpirySettlementTimeOfDay;
+            _nextOptionExpirySettlementTime = Algorithm.UtcTime < settlementTime
+                ? settlementTime
+                : settlementTime.AddDays(1);
+
+            foreach (var security in Algorithm.Securities.Values
+                .Where(security => security.Symbol.SecurityType.IsOption()
+                    && security.Holdings.Quantity != 0
+                    && OptionSymbol.IsOptionContractExpired(security.Symbol, Algorithm.UtcTime))
+                .OrderBy(security => security.Symbol.ID.Symbol))
+            {
+                // Already raised and not yet filled: the hourly pass used to throw here, which killed
+                // the run; a settlement pass must simply skip work in flight.
+                if (!_pendingOptionAssignments.Add(security.Symbol)) continue;
+
+                Log.Trace($"BacktestingBrokerage.ProcessExpiredOptionSettlements(): {Algorithm.UtcTime} " +
+                    $"settling {security.Symbol} holdings {security.Holdings.Quantity} at intrinsic/assignment.");
+                OnOptionNotification(new OptionNotificationEventArgs(security.Symbol, 0, "Option expired"));
+            }
+        }
+
+        /// <summary>
         /// Helper method to drive option assignment models
         /// </summary>
         private void ProcessAssignmentOrders()
         {
+            ProcessExpiredOptionSettlements();
+
             if (Algorithm.UtcTime >= _nextOptionAssignmentTime)
             {
                 _nextOptionAssignmentTime = Algorithm.UtcTime.RoundDown(Time.OneHour) + Time.OneHour;
 
                 foreach (var security in Algorithm.Securities.Values
-                    .Where(security => security.Symbol.SecurityType.IsOption() && security.Holdings.IsShort)
+                    // Expired contracts belong to ProcessExpiredOptionSettlements() at its own
+                    // time of day; leaving them here put a Friday expiry into Monday 09:00.
+                    .Where(security => security.Symbol.SecurityType.IsOption() && security.Holdings.IsShort
+                        && !OptionSymbol.IsOptionContractExpired(security.Symbol, Algorithm.UtcTime))
                     .OrderBy(security => security.Symbol.ID.Symbol))
                 {
                     var option = (Option)security;

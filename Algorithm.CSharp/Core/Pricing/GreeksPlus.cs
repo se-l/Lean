@@ -34,13 +34,12 @@ namespace QuantConnect.Algorithm.CSharp.Core.Pricing
 
         // Non-Greeks
         public double HV { get => _hV ?? (double)OCW.HistoricalVolatility(); }
-        //public double IV { get => _iV ?? OCW.IV(_algo.MidPrice(Security.Symbol), _algo.MidPrice(Underlying(Security.Symbol)), 0.001); }
         public double IV
         {
             get
             {
                 if (_iV != null && _iV != 0) return (double)_iV;
-                _iV = SurfaceIV() ?? _algo.MidIV(Security.Symbol);
+                _iV = _algo.MidIVSsviRisk(Security.Symbol);
                 return _iV ?? double.NaN;
             }
         }
@@ -157,23 +156,33 @@ namespace QuantConnect.Algorithm.CSharp.Core.Pricing
             _iVdS = IVdS;
             _dte = DTE;
 
-            _delta = Delta;
-            _gamma = Gamma;
-            _deltaDecay = DeltaDecay;
-            _dSdIV = DDeltadIV;
+            // Snapshot only the greeks the configured batch actually carries. Every masked-out greek
+            // falls back to its OWN single FD solve in OptionContractWrap.FromBatch, so the old
+            // unconditional snap turned one GREEKS call into one call plus seven singles — per position,
+            // on every GetGreeks1(). That is where the per-slice greek count was going (AMAT run
+            // 2026-11-19: 72 greeks/slice against a mask of four).
+            // Attribution wants the full set (the higher-order PnL terms read vanna, volga, the decays,
+            // speed and color); everything else wants the cheap four. One switch, so a run that reads
+            // pnl_vanna does not silently get zeroes.
+            ushort mask = _algo.Cfg.PnLExplainGreeks ? GreekMask.All : GreekMask.Parse(_algo.Cfg.PricerGreekMask);
 
-            _theta = Theta;
-            _thetaDecay = ThetaDecay;
+            _delta = (mask & GreekMask.Delta) != 0 ? Delta : 0;
+            _gamma = (mask & GreekMask.Gamma) != 0 ? Gamma : 0;
+            _deltaDecay = 0;                                                    // not implemented
+            _dSdIV = (mask & GreekMask.Vanna) != 0 ? DDeltadIV : 0;             // Vanna
 
-            _vega = Vega;
-            _vegaDecay = VegaDecay;
-            _dIV2 = DIV2;
+            _theta = (mask & GreekMask.Theta) != 0 ? Theta : 0;
+            _thetaDecay = (mask & GreekMask.ThetaDecay) != 0 ? ThetaDecay : 0;
 
-            _rho = Rho;
+            _vega = (mask & GreekMask.Vega) != 0 ? Vega : 0;
+            _vegaDecay = (mask & GreekMask.VegaDecay) != 0 ? VegaDecay : 0;
+            _dIV2 = (mask & GreekMask.Volga) != 0 ? DIV2 : 0;                   // Volga
 
-            _dS3 = DS3;
-            _gammaDecay = GammaDecay;
-            _dGammaDIV = DS2dIV;
+            _rho = 0;                                                           // not implemented
+
+            _dS3 = (mask & GreekMask.Speed) != 0 ? DS3 : 0;                     // Speed
+            _gammaDecay = (mask & GreekMask.GammaDecay) != 0 ? GammaDecay : 0;
+            _dGammaDIV = (mask & GreekMask.GammaVol) != 0 ? DS2dIV : 0;         // GammaVol
 
             return this;
         }

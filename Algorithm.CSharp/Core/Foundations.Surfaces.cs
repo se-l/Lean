@@ -5,6 +5,8 @@ using QuantConnect.Algorithm.CSharp.Core.Indicators;
 using QuantConnect.Configuration;
 using QuantConnect.Securities;
 using QuantConnect.Securities.Equity;
+using QuantConnect.Securities.Option;
+using QuantConnect.Algorithm.CSharp.Core.Pricing;
 
 namespace QuantConnect.Algorithm.CSharp.Core
 {
@@ -102,16 +104,32 @@ namespace QuantConnect.Algorithm.CSharp.Core
         /// delta plus zeros, and a hedge sized off it is a guess. That is what fired on the first second
         /// of live: a hedge taken before any surface existed, sized off an equity-only delta.
         /// </summary>
-        public bool HasSsviSurface(Symbol symbol)
+        public bool HasSsviSurface(Symbol symbol) => HasSsviSurface(symbol, out _);
+
+        /// <summary>
+        /// Same check, plus the reason it failed. `reason` is null when the surface is usable; otherwise
+        /// it is a human-readable cause suitable for a hedge log.
+        /// </summary>
+        public bool HasSsviSurface(Symbol symbol, out string reason)
         {
-            if (symbol == null) return false;
-            if (symbol.SecurityType != SecurityType.Equity && symbol.SecurityType != SecurityType.Option) return false;
+            reason = null;
+            if (symbol == null) { reason = "symbol is null"; return false; }
+            if (symbol.SecurityType != SecurityType.Equity && symbol.SecurityType != SecurityType.Option)
+            {
+                reason = $"{symbol.SecurityType} is not an equity or option";
+                return false;
+            }
             Symbol underlying = symbol.SecurityType == SecurityType.Option ? symbol.Underlying : symbol;
-            if (!Securities.TryGetValue(underlying, out Security security) || security is not Equity equity) return false;
+            if (!Securities.TryGetValue(underlying, out Security security) || security is not Equity equity)
+            {
+                reason = $"no equity security for {underlying}";
+                return false;
+            }
 
             if (!IvSurfaceSsviRisk.TryGetValue(equity, out IIVSurface surface) ||
                 surface is not IVSurfaceSSVI ssvi || !ssvi.IsCalibrated || ssvi.ModelParams is not { Count: > 0 })
             {
+                reason = $"no calibrated SSVI risk surface for {underlying} (risk-surface-id={RiskSurfaceId})";
                 return false;
             }
 
@@ -123,6 +141,10 @@ namespace QuantConnect.Algorithm.CSharp.Core
             {
                 if (held.Type != SecurityType.Option || held.Symbol.Underlying != underlying) continue;
                 if (Portfolio[held.Symbol].Quantity == 0) continue;
+                // Expired contracts cannot be hedged, and the producer correctly drops their tenor
+                // from the next session's calibration. A stale expiry still sitting in the portfolio
+                // must not make a live surface look absent for the whole run.
+                if (held.Symbol.ID.Date < Time.Date) continue;
                 if (ssvi.ModelParams.ContainsKey(held.Symbol.ID.Date)) continue;
                 (missing ??= new List<DateTime>()).Add(held.Symbol.ID.Date);
             }
@@ -132,13 +154,45 @@ namespace QuantConnect.Algorithm.CSharp.Core
             }
 
             missing.Sort();
+            reason = $"{underlying} surface carries {ssvi.ModelParams.Count} tenors but no params for " +
+                     $"{string.Join(", ", missing.Distinct().Select(d => d.ToString("yyyy-MM-dd")))} — held contracts on those " +
+                     $"expiries would fall back to quoted IV";
             // Key on the GAP as well as the underlying: a different missing expiry set is new information
             // and should be reported even if an earlier gap was already logged today.
             LogOncePerDay($"SsviSurfaceCoverage:{underlying.Value}:{missing[0]:yyyyMMdd}-{missing[^1]:yyyyMMdd}-{missing.Count}",
-                $"{Time} HasSsviSurface: {underlying} surface carries {ssvi.ModelParams.Count} tenors but no params for " +
-                $"{string.Join(", ", missing.Distinct().Select(d => d.ToString("yyyy-MM-dd")))} — held contracts on those " +
-                $"expiries would fall back to quoted IV. Not hedging on this surface.");
+                $"{Time} HasSsviSurface: {reason}. Not hedging on this surface.");
             return false;
+        }
+
+        /// <summary>
+        /// Contract price implied by the risk SSVI surface at an explicit spot: T-1's fitted IV for
+        /// this strike/expiry, evaluated sticky-strike at <paramref name="spot"/>, priced with the
+        /// tenor remaining at the current calc time.
+        ///
+        /// This is what makes a pre-market delta possible. Before 09:30 the option has no quote, and
+        /// the pricer refuses a non-positive contract price (OptionContractWrap.InvalidInputs), so
+        /// greeks would be NaN. Returns false — never a made-up price — when the surface is not
+        /// calibrated, carries no params for this expiry, or the implied IV/price is not finite.
+        /// </summary>
+        public bool TrySurfacePrice(Option option, decimal spot, out decimal price)
+        {
+            price = 0;
+            if (option == null || spot <= 0) return false;
+
+            Symbol underlying = option.Symbol.Underlying;
+            if (!Securities.TryGetValue(underlying, out Security security) || security is not Equity equity) return false;
+            if (!IvSurfaceSsviRisk.TryGetValue(equity, out IIVSurface surface) || surface is not IVSurfaceSSVI ssvi) return false;
+            if (!ssvi.IsCalibrated || !ssvi.HasParams(option)) return false;
+
+            double iv = ssvi.IV(option, spot);
+            if (!double.IsFinite(iv) || iv <= 0) return false;
+
+            // The price argument of NPV() is only the pricer's validity guard; second arg is spot.
+            double model = OptionContractWrap.E(this, option, Time.Date).NPV(iv, spot);
+            if (!double.IsFinite(model) || model < 0) return false;
+
+            price = (decimal)model;
+            return true;
         }
 
     }

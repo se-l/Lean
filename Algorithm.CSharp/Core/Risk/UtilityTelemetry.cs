@@ -20,6 +20,13 @@ namespace QuantConnect.Algorithm.CSharp.Core.Risk
         /// utility loop builds thousands per bar) would otherwise dominate the emission itself.
         private static readonly ConcurrentDictionary<Type, PropertyInfo[]> Properties = new();
 
+        /// <summary>The terms the decision is made of. Anything else is a diagnostic and stays uncomputed.</summary>
+        private static readonly HashSet<string> Emitted = new()
+        {
+            "Utility", "UtilityTargetHoldings", "UtilityCapitalCostPerDay", "UtilityEquityPosition",
+            "UtilityGamma", "UtilityTransactionCosts", "UtilityRiskScenario",
+        };
+
         /// <summary>
         /// Emit one utility evaluation as gauges. `enabled=false` is a no-op so the whole stream can
         /// be switched off from config without touching call sites.
@@ -31,9 +38,14 @@ namespace QuantConnect.Algorithm.CSharp.Core.Risk
                 return;
             }
 
+            // WHITELIST, not "every public double". The decision sum is built from these terms; the rest
+            // (vanna, theta, volga, dont-sell-body, margin...) are diagnostics that each pull their own
+            // greeks out of the pricer. Emitting them turned a nice-to-know into 231,700 vanna calls on
+            // one backtest - all of it for metrics nobody reads.
             PropertyInfo[] properties = Properties.GetOrAdd(utility.GetType(), type => type
                 .GetProperties(BindingFlags.Public | BindingFlags.Instance)
                 .Where(p => p.PropertyType == typeof(double) && p.GetIndexParameters().Length == 0)
+                .Where(p => Emitted.Contains(p.Name))
                 .OrderBy(p => p.Name, StringComparer.Ordinal)
                 .ToArray());
 

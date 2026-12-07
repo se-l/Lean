@@ -20,22 +20,8 @@
   },
   "LogOrderUpdates": true,
   "VolatilityPeriodDays": 3,
-
-  /// Scoping Contracts for data feed subscription
-  "ScopeContractStrikeOverUnderlyingMax": 1.35,
-  "ScopeContractStrikeOverUnderlyingMin": 0.65,
   // Minimum DTE to CLOSE a position (post-release buy-backs and sells). -1 disables: {"_": 7, "AMAT": -1}.
   "MinDteClosePosition": { "_": 7 },
-  "ScopeContractMinDTE": 0,
-  "ScopeContractMaxDTE": 730,
-  ///
-  
-  "UpcomingEventLongIV": { // To be deleted and inferred from utils.
-    "_": false
-  },
-  "UpcomingEventCalendarSpreadStartDaysPrior": { // To be deleted and inferred from utils.
-    "_": 2
-  },
   ///
 
   /// Gamma scalping
@@ -53,9 +39,6 @@
   },
   "TargetMaxEquityPositionUSD": {
     "_": 4000
-  },
-  "TargetMarginAsFractionOfNLV": {
-    "_": 0.5
   },
   "MinSubmitRequestsUnprocessedBlockingSubmit": 5,
   "MinCancelRequestsUnprocessedBlockingSubmit": 3,
@@ -81,7 +64,6 @@
   ///
 
   "EquityShortingRate": 0.1,
-  "DiscountRatePortfolioCAGR": 0.0435,
   "DiscountRateMarket": 0.0435, // https://www.bloomberg.com/markets/rates-bonds/government-bonds/us.  Needs to become a TS.
 
   /// OrderUtils Discounting Spread
@@ -195,8 +177,8 @@
   },
   "BufferIntraSpreadRatioSpreadThreshold": 0.05,
   "BufferIntraSpreadWaitingPeriodSeconds": 15,
-  "BufferIntraSpreadQuotes": true,
-  "RequestContractsSchedulesBacktestNMaximum": 10,
+  "BufferIntraSpreadQuotes": true,  // false during backtesting
+  "RequestContractsSchedulesBacktestNMaximum": -1,
   "RequestContractsSchedules": {
     "_": [
       {
@@ -247,6 +229,7 @@
     ]
   },
   "MinutesBeforeMarketCloseHedgeDeltaFlat": 2,
+  "MinutesBeforeMarketOpenHedgeDeltaFlat": 15,
   "MinutesAfterOpenMMWindowStarts": 1,
   "MinutesBeforeCloseMMWindowEnds": 5,
   "MinutesBeforeCloseHedgeToAcrossDs": 3,
@@ -259,14 +242,62 @@
   "EquityHedgeMode": { "_": 4 },
   // PRICING: 0-Agressive (pay the spread); 1-Mid; 2-Passive (one tick inside).
   "EquityHedgePricingMode": { "_": 2 },
+  // Band shape for the delta hedge: "intercept" (20 + |Gamma|) or "gamma" (expected delta drift over
+  // HedgeBandHorizonMinutes). Beta = fraction of the band the hedge lands on (1 = edge, 0.5 = half way
+  // back to flat). Beta < 1 is the hysteresis that stops the next tick breaching again.
+  "PriceUpdateOncePerSlice": true,
+  "PerfProfile": false,
+  "PerfProfileMinMs": 25,
+  "IvBracketFromSurface": false,
+  "IvBracketFraction": 0.5,
+  // "npv" exact (2 FD solves per sweep curve); "vega-shadow" = vega walk + exact confirmation on every
+  // suggested update, logged every 15 min (runs / suggested / TP / FP / precision); "vega" = no confirmation.
+  "SweepPriceMode": { "_": "vega" },
+  // Order placement fork (see IOrderPlacementStrategy): "sweep" = production, "test" = fixed spread fraction.
+  "OrderPlacement": { "_": "sweep" },
+  "TestPlacementBuySpreadFraction": 0.6,
+  "TestPlacementSellSpreadFraction": 0.4,
+  // Option fill model in backtests: "vega" (probabilistic, production) or "theta-test" (delayed, fixed price).
+  "FillModelMode": "vega",
+  "FillDelaySeconds": 30,
+  "FillSpreadExponent": 1,
+  // Full greek snapshot for PnL attribution (vanna/volga/decays/speed); false keeps it to the mask.
+  "PnLExplainGreeks": true,
+  // Backtest: request a target portfolio only while the book is empty, and only from the schedule.
+  "BacktestRequestPortfolioOnEmptyTargetPortfolioAndScheduleOnly": true,
+  "BacktestRequestPortfolioOnScheduleOnly": true,
+  "ThetaCornerSigma": 2.0,
+  "ThetaWingSigma": 3.0,
+  "ThetaGapWindowDays": 90,
+  // Moneyness replica: reconcile once per (ticker, day) in backtests; on mismatch keep the local replica.
+  "MoneynessForwardReconcile": true,
+  "MoneynessForwardUseRpcOnMismatch": false,
+  // Diagnostic: log universe membership changes (Lean clears IsTradable on removal and never restores it).
+  "LogUniverseChanges": true,
+  // Master switch for sweeping; false prices everything from the placement strategy.
+  "SweepEnabled": true,
+  // Reuse a sweep curve while it is fresh and both IVs are within the tolerance: 0 = recompute every quote.
+  "SweepMemoMs": 0,
+  "SweepMemoIvTolerance": 0.02,
+  // "invert" = price -> IV (exact, attribution grade); "vega" = surface σ ∓ halfspread/vega (backtests).
+  "BidAskIvMode": { "_": "vega" },
+  "HedgeBandMode": { "_": "intercept" },
+  "HedgeBandHorizonMinutes": { "_": 30 },
+  "HedgeBandBeta": { "_": 1.0 },
   "MaxDesiredOrders": 20,
+  // How many portfolios Mind is asked for (proto NPortfolios) and how many Lean keeps.
+  "MaxTargetPortfolios": 1,
   // One pricer round trip for every greek of a node (was: one per greek, ~40 per contract).
   // Hedge delta composition: "surface" adds the vega × dσ/dS smile term (risk surface) to the
   // sticky-strike delta; "none" keeps the historical sticky-strike-only hedge.
   "DeltaHedgeSkewTerm": "surface",
-  // Multiplier on the smile term; -1 flips the sticky-moneyness sign, 0 mutes it without editing the mode.
-  "DeltaHedgeSkewScale": 1.0,
+  // Multiplier on the smile term;
+  // λ = stickiness (1 sticky moneyness, 0 sticky strike (no MV term; BS delta only), >1 leverage)
+  "DeltaHedgeSkewScale": 1,
   "PricerBatchGreeks": true,
+  // Greeks a GREEKS batch asks for. Each is a separate FD solve on the pricer; the rest come back NaN
+  // and fall back to a single-greek call if a caller really needs them. "all" restores the old behaviour.
+  "PricerGreekMask": "delta,gamma,theta,vega",
   // Reuse a utility order while spot (bps grid), IV (vol-point grid) and the portfolio are unchanged.
   "UtilityCacheEnabled": true,
   "UtilityCacheSpotBucketBps": 5.0,
@@ -282,5 +313,12 @@
   // Age in seconds at which a request the handler never picked up is cancelled so the algo can
   // resubmit. <= 0 disables the cancel (warn only). Keep above the observed queue latency and well
   // below Lean's own 15-minute unprocessed-request runtime error.
-  "OrderSubmissionCancelSeconds": 120
+  "OrderSubmissionCancelSeconds": 120,
+  "ThetaProfileEnabled": 1,
+  "RequestTargetPortfolioOnMinAfterOpen": {"_":  [10, 345]},
+  "UnderlyingMovedX2RequestTargetPortfolio": {"_":  0.04},
+  "UnderlyingMovedX2CheckDeltaRiskExceedingBand": {"_":  0.002},
+  "ThetaMarginBudget": {"_":  5000},
+  // Gross option-lot budget for the post-earnings theta-capture solver (not the earnings schedule).
+  "ThetaTargetContracts": 40
 }

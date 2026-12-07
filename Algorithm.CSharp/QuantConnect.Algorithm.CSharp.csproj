@@ -38,7 +38,6 @@
   </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="Google.Protobuf" Version="3.27.1" />
-    <PackageReference Include="NetMQ" Version="4.0.2.2" />
     <PackageReference Include="QuantConnect.pythonnet" Version="2.0.38" />
     <PackageReference Include="Accord" Version="3.6.0" />
     <PackageReference Include="Accord.Fuzzy" Version="3.6.0" />
@@ -70,6 +69,23 @@
   <ItemGroup>
     <EditorConfigFiles Remove="C:\repos\quantconnect\Lean\Algorithm.CSharp\.editorconfig" />
   </ItemGroup>
+  <PropertyGroup>
+    <FinoRustNativeDir Condition="'$(FinoRustNativeDir)' == ''">$(MSBuildThisFileDirectory)..\..\..\FinoRust\target\release\</FinoRustNativeDir>
+  </PropertyGroup>
+  <ItemGroup>
+    <None Include="$(FinoRustNativeDir)libfinorust.so"
+          Condition="'$(OS)' != 'Windows_NT' And Exists('$(FinoRustNativeDir)libfinorust.so')">
+      <Link>libfinorust.so</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+    </None>
+    <None Include="$(FinoRustNativeDir)finorust.dll"
+          Condition="'$(OS)' == 'Windows_NT' And Exists('$(FinoRustNativeDir)finorust.dll')">
+      <Link>finorust.dll</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+    </None>
+  </ItemGroup>
   <Target Name="GenerateProto" AfterTargets="Compile">
     <Exec Command="protoc -I=&quot;../Algorithm.CSharp/Core/IO/protos&quot; --csharp_out=&quot;../Algorithm.CSharp/Core/IO/protos&quot; &quot;../Algorithm.CSharp/Core/IO/protos/Common.proto&quot;" />
     <Exec Command="protoc -I=&quot;../Algorithm.CSharp/Core/IO/protos&quot; --csharp_out=&quot;../Algorithm.CSharp/Core/IO/protos&quot; &quot;../Algorithm.CSharp/Core/IO/protos/RequestTargetPortfolios.proto&quot;" />
@@ -77,5 +93,7 @@
     <Exec Command="protoc -I=&quot;../Algorithm.CSharp/Core/IO/protos&quot; --csharp_out=&quot;../Algorithm.CSharp/Core/IO/protos&quot; &quot;../Algorithm.CSharp/Core/IO/protos/Command.proto&quot;" />
     <Exec Command="protoc -I=&quot;../Algorithm.CSharp/Core/IO/protos&quot; --csharp_out=&quot;../Algorithm.CSharp/Core/IO/protos&quot; &quot;../Algorithm.CSharp/Core/IO/protos/RequestSSVICalibration.proto&quot;" />
     <Exec Command="protoc -I=&quot;../Algorithm.CSharp/Core/IO/protos&quot; --csharp_out=&quot;../Algorithm.CSharp/Core/IO/protos&quot; &quot;../Algorithm.CSharp/Core/IO/protos/PfRiskScenarios.proto&quot;" />
+    <Exec Command="protoc -I=&quot;../Algorithm.CSharp/Core/IO/protos&quot; --csharp_out=&quot;../Algorithm.CSharp/Core/IO/protos&quot; &quot;../Algorithm.CSharp/Core/IO/protos/RequestMVScale.proto&quot;" />
+    <Exec Command="protoc -I=&quot;../Algorithm.CSharp/Core/IO/protos&quot; --csharp_out=&quot;../Algorithm.CSharp/Core/IO/protos&quot; &quot;../Algorithm.CSharp/Core/IO/protos/SurfaceEvent.proto&quot;" />
   </Target>
 </Project>

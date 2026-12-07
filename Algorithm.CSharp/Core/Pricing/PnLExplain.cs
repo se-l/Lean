@@ -8,7 +8,7 @@ namespace QuantConnect.Algorithm.CSharp.Core.Pricing
     public class PnLExplain
     {
         private readonly Position _position;
-        private readonly double positionQuantity;
+        private double positionQuantity;
 
         private readonly DateTime ts0;
         private GreeksPlus g0;
@@ -43,16 +43,25 @@ namespace QuantConnect.Algorithm.CSharp.Core.Pricing
             positionQuantity = (double)(position.Quantity * position.Multiplier);  // Q over lifetime of position
             ts0 = position.Trade0.Ts0;
 
-            decimal tradeQuantity = position.Trade0.Quantity * position.Multiplier;  // Trade fill Q at fill. Instant.
-            decimal deltaMid = position.Trade0.Delta2MidFill;
-
-            // Non-Greek PnL
-            PnLDeltaFillMid = Math.Abs(tradeQuantity) * deltaMid; // Gained on fill. Counted as unrealized until next trade changes the position. Only use Trade0, otherwise double counting....
+            // Both legs of the round trip: the entry (Trade0) AND the exit (Trade1). Only Trade0 was
+            // counted before, so a rolled book lost half its spread capture and half its commission
+            // — the two costs the attribution exists to expose. A chain of three trades is two
+            // round trips, i.e. two PnLExplain objects, each covering one period.
+            PnLDeltaFillMid = FillVsMid(position.Trade0);
             PnLFee = position.Trade0.Fee;
+            if (position.Trade1 != null)
+            {
+                PnLDeltaFillMid += FillVsMid(position.Trade1);
+                PnLFee += position.Trade1.Fee;
+            }
 
             //        # missed negative carry cost (interest payments). Not Greeks related though. Goes elsewhere.
             //        # Missing changes in Correlation leading to portfolio valuation differences.
         }
+
+        /// <summary>Spread captured on one fill: |qty| x (mid - fill), signed by the trade side.</summary>
+        private static decimal FillVsMid(Trade trade) =>
+            Math.Abs(trade.Quantity * trade.Multiplier) * trade.Delta2MidFill;
 
         private static decimal DS(decimal s1, decimal s0) => s1 - s0;
         private static double DT(DateTime ts1, DateTime ts0) => (ts1 - ts0).TotalSeconds / 86400;
@@ -60,78 +69,79 @@ namespace QuantConnect.Algorithm.CSharp.Core.Pricing
         private static double DR(double r1, double r0) => r1 - r0;
         private static decimal DIVdS(decimal iVdS1, decimal iVdS0) => iVdS1 - iVdS0;
 
+        /// <summary>
+        /// Recompute the full cumulative attribution from the position's snapshot history.
+        ///
+        /// This is deliberately stateless. A Position can be replaced on a fill, which used to
+        /// discard the incremental `_prev` state and leave every component at zero for the rest of
+        /// the life. Walking the (small) snapshot history on each call is cheap compared with a
+        /// silently empty attribution, and the observation writer diffs successive results to get
+        /// the interval PnL.
+        /// </summary>
         public PnLExplain Update(List<PositionSnap> snaps)
         {
-            PositionSnap snap0 = null;
-            PositionSnap snap1 = null;
-            double dS;
-            double dT;
-            double dIV;
-            double dIVdS;
-            double dR;
+            positionQuantity = (double)(_position.Quantity * _position.Multiplier);
 
-            DateTime ts1 = _position.Trade1?.Ts0 ?? snaps.Last().Ts0;
+            PnLDeltaIVdS = 0;
+            PnLVanna = 0;
+            PnLVega = 0;
+            PnLVegaDecay = 0;
+            PnLVolga = 0;
+            PnLDelta = 0;
+            PnLGamma = 0;
+            PnLDeltaDecay = 0;
+            PnLTheta = 0;
+            PnLThetaDecay = 0;
+            PnLdS3 = 0;
+            PnLGammaDecay = 0;
+            PnLdGammaDIV = 0;
+            PnLRho = 0;
 
-            // cannot integrate area under curve like here. The quadratic elements overshoot.
-            foreach (var snap in snaps.Where(s => s.Ts0 >= ts0 && s.Ts0 <= ts1))
+            DateTime ts1 = snaps.Count == 0 ? ts0 : snaps.Max(s => s.Ts0);
+            PositionSnap prev = null;
+            foreach (var snap in snaps.Where(s => s.Ts0 >= ts0 && s.Ts0 <= ts1).OrderBy(s => s.Ts0))
             {
-                if (snap0 == null)
-                {                     
-                    snap0 = snap;
+                if (prev == null)
+                {
+                    prev = snap;
                     continue;
                 }
-                g0 = snap0.Greeks;
-                snap1 = snap;
-                dS = (double)DS(snap1.Mid0Underlying, snap0.Mid0Underlying);
-                dT = DT(snap1.Ts0, snap0.Ts0);
-                dIV = DIV(snap1.IVMid0, snap0.IVMid0);
-                dIVdS = (double)DIVdS(snap1.SurfaceIVdS, snap0.SurfaceIVdS);
-                dR = DR(0, 0);
+                if (snap.Ts0 <= prev.Ts0) continue;
 
-                // Dont double count Greeks. Snapping more often may only correct for higher order terms, given BSM is a complete model, adjusted by IV.
-                // double dDelta = snap.Greeks.Delta - g0.Delta;
-                // double dVega = snap.Greeks.Vega - g0.Vega;
-                // ...
+                g0 = prev.Greeks;
+                double dS = (double)DS(snap.Mid0Underlying, prev.Mid0Underlying);
+                double dT = DT(snap.Ts0, prev.Ts0);
+                double dIV = DIV(snap.IVMid0, prev.IVMid0);
+                double dIVdS = (double)DIVdS(snap.SurfaceIVdS, prev.SurfaceIVdS);
+                double dR = DR(0, 0);
 
-                PnLDeltaIVdS = positionQuantity * g0.Vega * dIVdS * dS;
-                PnLVanna = positionQuantity * g0.DDeltadIV * dIV * dS;  // dSdIV, Vanna, ( dSdIV == dIVdS ) - https://optionstradingiq.com/vanna-greek/
-
-                PnLVega = positionQuantity * g0.Vega * dIV;  // dIV
-                PnLVegaDecay = positionQuantity * g0.VegaDecay * dIV * dT;  // dIVdT, Veta
-                PnLVolga = positionQuantity * 0.5 * g0.DIV2 * Math.Pow(dIV, 2);  // dIV2 - Vomma
-
-                // Greek PLs
-
-                // Delta
-                PnLDelta += positionQuantity * g0.Delta * dS;  // dS
-                PnLGamma += positionQuantity * 0.5 * g0.Gamma * Math.Pow(dS, 2);  // dS2
-                PnLDeltaDecay += positionQuantity * g0.DeltaDecay * dS * dT;  // dSdT, Charm.
-
-                // Theta
+                PnLDeltaIVdS += positionQuantity * g0.Vega * dIVdS * dS;
+                PnLVanna += positionQuantity * g0.DDeltadIV * dIV * dS;
+                PnLVega += positionQuantity * g0.Vega * dIV;
+                PnLVegaDecay += positionQuantity * g0.VegaDecay * dIV * dT;
+                PnLVolga += positionQuantity * 0.5 * g0.DIV2 * Math.Pow(dIV, 2);
+                PnLDelta += positionQuantity * g0.Delta * dS;
+                PnLGamma += positionQuantity * 0.5 * g0.Gamma * Math.Pow(dS, 2);
+                PnLDeltaDecay += positionQuantity * g0.DeltaDecay * dS * dT;
                 PnLTheta += positionQuantity * g0.Theta * dT;
-                // dTdS,Charm included with DeltaDecay above
-                PnLThetaDecay += positionQuantity * 0.5 * g0.ThetaDecay * Math.Pow(dT, 2);  // dT2.
-                                                                                           // dTdIV - included with dIVdT below
+                PnLThetaDecay += positionQuantity * 0.5 * g0.ThetaDecay * Math.Pow(dT, 2);
+                PnLdS3 += positionQuantity * (1.0 / 6.0) * g0.DS3 * Math.Pow(dS, 3);
+                PnLGammaDecay += positionQuantity * 0.5 * g0.GammaDecay * dT * Math.Pow(dS, 2);
+                PnLdGammaDIV += positionQuantity * 0.5 * g0.DS2dIV * dIV * Math.Pow(dS, 2);
+                PnLRho += positionQuantity * g0.Rho * dR;
 
-                // Greeks - 3rd order
-                PnLdS3 += positionQuantity * (1.0 / 6.0) * g0.DS3 * Math.Pow(dS, 3);  // dS3, Speed. Change of Gamma with Underlying Price.
-                PnLGammaDecay += positionQuantity * 0.5 * g0.GammaDecay * dT * Math.Pow(dS, 2);  // dS2dT, Color ; knife edge
-                PnLdGammaDIV += positionQuantity * 0.5 * g0.DS2dIV * dIV * Math.Pow(dS, 2);  // dS2dIV, Zomma
-
-                // Rho - no change simulated as of now.
-                PnLRho = positionQuantity * g0.Rho * dR;
-
-                snap0 = snap1;
+                prev = snap;
             }
 
             PnLTotal =
-                (double)PnLDeltaFillMid + (double)PnLFee + // Non-Greek
-                PnLDelta + PnLGamma + PnLDeltaDecay + PnLVanna + PnLdS3 + PnLGammaDecay + PnLdGammaDIV + // dS
-                PnLTheta + PnLThetaDecay + // dT
-                PnLVega + PnLVegaDecay + PnLVolga + // dIV
-                PnLRho;  // dR
+                (double)PnLDeltaFillMid + (double)PnLFee +
+                PnLDelta + PnLGamma + PnLDeltaDecay + PnLVanna + PnLdS3 + PnLGammaDecay + PnLdGammaDIV +
+                PnLTheta + PnLThetaDecay +
+                PnLVega + PnLVegaDecay + PnLVolga +
+                PnLRho;
             PnLNetHedge = PnLTotal - PnLDelta;
-            PnLHedgingErrorDelta = PnLTotal / PnLDelta - 1;
+            // PnLHedgingErrorDelta omitted: it divides by PnLDelta, which is ~0 on a hedged book,
+            // so it reported inf/NaN rather than an error. The residual vs actual PnL replaces it.
             return this;
         }
     }

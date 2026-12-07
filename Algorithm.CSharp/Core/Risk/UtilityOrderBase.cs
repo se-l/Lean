@@ -4,13 +4,11 @@ using QuantConnect.Orders;
 using QuantConnect.Securities.Option;
 using QuantConnect.Algorithm.CSharp.Core.Pricing;
 using System.Collections.Generic;
-using Accord.Math;
 using QuantConnect.Securities;
 using Fasterflect;
 using QuantConnect.Securities.Equity;
 using static QuantConnect.Algorithm.CSharp.Core.Statics;
 using QuantConnect.Util;
-using static QuantConnect.Algorithm.CSharp.Core.Foundations;
 
 namespace QuantConnect.Algorithm.CSharp.Core.Risk
 {
@@ -24,6 +22,17 @@ namespace QuantConnect.Algorithm.CSharp.Core.Risk
     /// </summary>
     public abstract class UtilityOrderBase : IUtilityOrder
     {
+        /// <summary>
+        /// "Do not trade this contract." Returned by the target-holdings term when there is no target
+        /// entry, when the order would move away from the target, or when the target equals the current
+        /// position. Evaluate() treats this value as a VETO - it is not just another summand, which is
+        /// how a large gamma/capital term used to re-enable trades that had no target behind them.
+        /// </summary>
+        public const double UtilNo = -2000;
+
+        /// <summary>Target-holdings term. UtilNo means "do not trade"; 0 for order types without targets.</summary>
+        public virtual double UtilityTargetHoldings => 0;
+
         protected Foundations _algo;
         protected Option _option;
         protected decimal? _price;
@@ -67,9 +76,6 @@ namespace QuantConnect.Algorithm.CSharp.Core.Risk
         public virtual double UtilityManualOrderInstructions { get => _utilityManualOrderInstructions ??= GetUtilityManualOrderInstructions(); }
         //protected double? _utilityVegaIV2Ewma;
         //public virtual double UtilityVegaIV2Ewma { get => _utilityVegaIV2Ewma ??= GetUtilityVegaIV2Ewma(); }
-        
-        protected double? _utlityVegaMispricedIVUntilExpiry;
-        public virtual double UtlityVegaMispricedIVUntilExpiry { get => _utlityVegaMispricedIVUntilExpiry ??= GetUtlityVegaMispricedIVUntilExpiry(); }
 
         protected double? _intradayVolatilityRisk;
         //public virtual double IntradayVolatilityRisk { get => _intradayVolatilityRisk ??= GetIntradayVolatilityRisk(); }
@@ -93,18 +99,8 @@ namespace QuantConnect.Algorithm.CSharp.Core.Risk
 
         protected double? _utitlityTransactionCosts;
         public virtual double UtilityTransactionCosts { get => _utitlityTransactionCosts ??= GetUtilityTransactionCosts(); }
-        protected double? _utilityDontSellBodyBuyWings;
-        public virtual double UtilityDontSellBodyBuyWings { get => _utilityDontSellBodyBuyWings ??= GetUtilityDontSellBodyBuyWings(); }
         protected double? _utitlityGamma;
         public virtual double UtilityGamma { get => _utitlityGamma ??= GetUtilityGamma(); }
-
-        protected double? _utitlityVannaRisk;
-        public virtual double UtilityVannaRisk { get => _utitlityVannaRisk ??= GetUtilityVannaRisk(); }
-        protected double? _utitlityDontLongLowDelta;
-        public virtual double UtilityDontLongLowDelta { get => _utitlityDontLongLowDelta ??= GetUtilityDontLongLowDelta(); }
-
-        protected double? _utitlityMargin;
-        public virtual double UtilityMargin { get => _utitlityMargin ??= GetUtilityMargin(); }
 
         /// <summary>
         /// Don't really want to increase inventory. Hard to Quantity. Attach price tag of 50...
@@ -137,7 +133,7 @@ namespace QuantConnect.Algorithm.CSharp.Core.Risk
             double dteDamping = Math.Max(0, 1 - dte * (3/7));
 
             var filter = new Func<IEnumerable<Position>, IEnumerable<Position>>(positions => positions.Where(p => p.UnderlyingSymbol == Underlying && p.Quantity != 0 && p.SecurityType == SecurityType.Option && p.Symbol.ID.Date == nextExpiry));
-            double orderDelta = OCW.Delta(IV(_price)) * (double)Quantity * 100;
+            double orderDelta = OCW.Delta(_algo.MidIVSsviExecution(Symbol)) * (double)Quantity * 100;
             double deltaPfTotal0 = (double)(_algo.PfRisk.RiskByUnderlying(Symbol, _algo.HedgeMetric(Underlying), filter: filter));
             double deltaPfTotal1 = orderDelta + deltaPfTotal0;
 
@@ -253,48 +249,6 @@ namespace QuantConnect.Algorithm.CSharp.Core.Risk
         }
 
         /// <summary>
-        /// Essentially an overall stress risk provile util. Stressing dS by +/- 15%. Becoming hugely influencial once algo excceeds a used margin threshold.
-        /// </summary>
-        /// <returns></returns>
-        protected double GetUtilityMargin()
-        {
-            // Bad bug here. Presumable caching related. Does not return consistently the same results across multiple backtests.
-            return 0;
-            decimal initialMargin;
-            decimal targetMarginAsFractionOfNLV = _algo.Cfg.TargetMarginAsFractionOfNLV.TryGetValue(Underlying.Value, out targetMarginAsFractionOfNLV) ? targetMarginAsFractionOfNLV : _algo.Cfg.TargetMarginAsFractionOfNLV[CfgDefault];
-            double marginUtilScaleFactor = _algo.Cfg.MarginUtilScaleFactor.TryGetValue(Underlying.Value, out marginUtilScaleFactor) ? marginUtilScaleFactor : _algo.Cfg.MarginUtilScaleFactor[CfgDefault];
-
-            initialMargin = _algo.InitialMargin();
-            if (initialMargin == 0)
-            {
-                return 0;  // No Position whatsover. Algo start.
-            }
-
-            //decimal excessLiquidity = _algo.Portfolio.MarginMetrics.ExcessLiquidity;
-            decimal marginExcessTarget = Math.Abs(Math.Min(0, _algo.Portfolio.TotalPortfolioValue * targetMarginAsFractionOfNLV - initialMargin));
-
-            // Order Level - IB also offers WhatIf calcs for margin added, but would not want to rely on slow forth n back...
-            // Ignores the fact that simply a lot positions cause higher margin, need to stop increasing them eventually.
-            double stressedPnl = (double)_algo.RiskProfiles[Underlying].WhatIfMarginAdd(Symbol, Quantity);
-            // positive is good, positive pnl, good utility
-
-            double utilMargin = stressedPnl * marginUtilScaleFactor +
-                                Math.Sign(stressedPnl) * Math.Min(Math.Pow((double)marginExcessTarget, 2), 1_000_000);  // Quadratic reward/punishment, once margin target has been exceeded
-
-            if (marginExcessTarget > 0)
-            {
-                string noNewPositionTag = "";
-                if (_algo.Portfolio[Symbol].Quantity == 0)
-                {
-                    noNewPositionTag = $"No new positions when margin target exceeeded. ";
-                    utilMargin += -10000;
-                }
-                _algo.Log($"GetUtilityMargin: {Symbol} {Quantity}. {noNewPositionTag}initialMargin={initialMargin} Exceeded by marginExcessTarget={marginExcessTarget}. utilMargin={utilMargin} based on stressedPnl={stressedPnl}");
-            }
-            return utilMargin;
-        }
-
-        /// <summary>
         /// The instantaneous cost + any following hedging costs.
         /// </summary>
         /// <returns></returns>
@@ -360,26 +314,6 @@ namespace QuantConnect.Algorithm.CSharp.Core.Risk
             }
         }
 
-        protected double GetUtilityDontSellBodyBuyWings()
-        {
-            if (UtilityGamma > 200 || UtilityMargin > 200) return 0;  // Means wanna hedge gamma and wings might be what's needed. Or want to hedge scenario risk or large moves.
-
-            double delta = Math.Abs(OCW.Delta(_algo.MidIV(Symbol)));  // MidIV - avoids entering/non entering clause depending on IVPrice
-            if (
-                (delta < 0.3 || delta > 0.7) && Quantity > 0  // Buying Wings
-            )
-            {
-                return -50;
-            }
-            else if (
-                delta is < 0.7 or > 0.3 && Quantity < 0  // Selling Bodys
-            )
-            {
-                return -50;
-            }
-            return 0;
-        }
-
         /// <summary>
         /// Vanna relies on dIV. To get the daily utility, would need IV forecasts. This is here is just the risk controller, keeping total Vanna low.
         /// </summary>
@@ -393,25 +327,6 @@ namespace QuantConnect.Algorithm.CSharp.Core.Risk
         }
 
         /// <summary>
-        /// VegaSkew
-        /// </summary>
-        protected double GetUtilityVanna()
-        {
-            return 0;
-        }
-        /// <summary>
-        /// 0.05 USD kinda options. Dont long'em
-        /// </summary>
-        /// <returns></returns>
-        protected double GetUtilityDontLongLowDelta()
-        {
-            if ( UtilityMargin > 200) return 0;  // May want to hedge scenario risk or large moves.
-
-            double delta = OCW.Delta((double)IVPrice);
-            return delta < 0.1 && Quantity > 0 ? -100 * (double)Quantity : 0;
-        }
-
-        /// <summary>
         /// Don't buy stuff about to expire. But that should be quantified. A risk is underlying moving after market close.
         /// To be fined. THere's a util on theta
         /// </summary>
@@ -419,21 +334,6 @@ namespace QuantConnect.Algorithm.CSharp.Core.Risk
         {
             return OrderDirection == OrderDirection.Buy && (_option.Symbol.ID.Date - _algo.Time.Date).Days <= 5 ? -(double)(Quantity * Multiplier) : 0;
         }
-
-        ///// <summary>
-        ///// Sell AM, Buy PM.
-        ///// </summary>
-        //protected double GetIntradayVolatilityRisk()
-        //{
-        //    if (_intradayVolatilityRisk != null) return (double)_intradayVolatilityRisk;
-
-        //    if (_algo.IntradayIVDirectionIndicators[_option.Underlying.Symbol].Direction().Length > 1) return 0;
-
-        //    double iv = IVPrice;
-        //    double intraDayIVSlope = _algo.IntradayIVDirectionIndicators[_option.Underlying.Symbol].IntraDayIVSlope;
-        //    double fractionOfDayRemaining = 1 - _algo.IntradayIVDirectionIndicators[_option.Underlying.Symbol].FractionOfDay(_algo.Time);
-        //    return OCW.Vega(iv) * intraDayIVSlope * fractionOfDayRemaining * (double)(Quantity * _option.ContractMultiplier);
-        //}
 
         /// <summary>
         /// Spread Discount will be applied reducing this.
@@ -495,60 +395,6 @@ namespace QuantConnect.Algorithm.CSharp.Core.Risk
             }            
         }
 
-
-        /// <summary>
-        /// Ignoring moving S, hence ignoring skew. surface ATM IV is slightly decreasing over lifetime. Skew closer to maturity will get steeper.
-        /// Earning money from vega only when IV is significantly above forecasted IV. Not trying to capture theta here...
-        /// 
-        /// Easier thinking in Delta/IV Currado Su surface. Less skew, more linear...
-        /// So would a slow moving IV measured in DTE to have an anchor, essentially looking to forecast IV, not HV.
-        /// 
-        /// Combines Skew, surface and term structure.
-        /// /// </summary>
-        protected double GetUtilityVegaIV2Ewma()
-        {
-            double midIV = _algo.MidIV(Symbol);            
-            if (midIV == 0) { return 0; }
-            double midIVEwma = _algo.MidIVSsvi(Symbol);
-            // Favors selling skewed wings.
-            double fv = (midIVEwma - midIV) * OCW.Vega(midIV) * (double)(Quantity * _option.ContractMultiplier);
-            return (double)_algo.DiscountedValue((decimal)fv, 1.0/365.0);  // Expecting intraday reversion to expected IV levels
-        }
-
-
-        /// <summary>
-        /// Difference between (RV - IV) * Vega
-        /// Vega - try get from AH surface, rather than somewhat unstable IV surface.
-        /// For earnings announcement, assume an increase of 2% in IV over current level up to 2 days before announcement. Then drop back to expected realized and start selling high IV.
-        /// </summary>
-        /// <returns></returns>
-        protected double GetUtlityVegaMispricedIVUntilExpiry()
-        {
-            Symbol underlying = Symbol.Underlying;
-            double vol1;
-            
-            // Prefer SSVI surface IV for vol0; fall back to IVPrice
-            Equity equity = _algo.ToEquity(underlying);
-            double vol0 = (_algo.IvSurfaceSsviRisk.TryGetValue(equity, out var surface) && surface.TryGetIV(_option, out double surfaceIv))
-                ? surfaceIv
-                : IVPrice;
-
-            _algo.EarningsBySymbol.TryGetValue(underlying.Value, out EarningsAnnouncement[] earningsAnnouncements);
-            if (earningsAnnouncements.Length > 0 && earningsAnnouncements.Where(x => (x.Date - _algo.Time.Date).Days < 45 && (x.Date - _algo.Time.Date).Days > 2).Any())
-            {
-                // FIXME To be calibrated, modeled. Need Fwd IV / IV Term structure.
-                vol1 = vol0 + 0.02;
-            }
-            else
-            {
-                vol1 = (double)ExpectedMeanRealizedVolatility(underlying);
-            }            
-            
-            double fv = (vol1 - vol0) * OCW.Vega(vol0) * (double)(Quantity * _option.ContractMultiplier);
-            if (!double.IsFinite(fv) || Math.Abs(fv) > MaxDecimalCast) { return 0; }  // (decimal) would throw
-            return (double)_algo.DiscountedValue((decimal)fv, _option);
-        }
-
         /// <summary>
         /// Simplified model. Consider changing to ATM, based on whether hedging error is reduced by that.
         /// </summary>
@@ -590,8 +436,7 @@ namespace QuantConnect.Algorithm.CSharp.Core.Risk
 
         protected double IV(decimal? price = null)
         {
-            //return _algo.MidIV(Symbol);
-            return (price ?? 0) == 0 ? _algo.MidIV(Symbol) : OCW.IV(_price, MidPriceUnderlying, 0.001);
+            return (price ?? 0) == 0 ? _algo.MidIVSsviExecution(Symbol) : OCW.IV(_price, MidPriceUnderlying, OptionContractWrap.Accuracy);
         }
         public override string ToString()
         {

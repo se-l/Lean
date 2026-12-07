@@ -283,6 +283,19 @@ namespace QuantConnect.Algorithm.CSharp.Core
                 foreach (Symbol symbol in add)
                 {
                     AddOptionContract(symbol, resolution: Resolution.Second, fillForward: false, extendedMarketHours: true);
+
+                    // Lean does not replace a Security object that already holds this symbol: the add
+                    // reuses the existing one, so a tradeable flag cleared earlier (universe membership
+                    // dropped, RemoveSecurity) survives the re-subscription and every signal for the
+                    // contract is rejected with "not marked tradeable" for the rest of the run
+                    // (AMAT 2026-08-17 11:15: IsDelisted=False, IsInternalFeed=False, inSecurities=True).
+                    // A subscribed, non-delisted contract is tradable; restore the flag and say so.
+                    if (Securities.TryGetValue(symbol, out Security security) && !security.IsTradable && !security.IsDelisted)
+                    {
+                        security.IsTradable = true;
+                        Log($"{Time} SyncOptionSubscriptions: {symbol} ({reason}) came back not tradable - " +
+                            $"marking tradable (stale flag on a reused Security object).");
+                    }
                 }
 
                 int removed = remove.Count(symbol => RemoveOptionContract(symbol, reason));

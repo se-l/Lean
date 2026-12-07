@@ -144,6 +144,7 @@ namespace QuantConnect.Algorithm.CSharp.Core
         /// </summary>
         private decimal GetPricePostEarningsReleasePricer(QuoteRequest<Option> qr)
         {
+            using var _pcs = QuantConnect.Algorithm.CSharp.Core.Pricing.PricingCallSite.Scope("Quote");
             if (qr == null) return 0;
 
             var sweep = RiskScenarioHandler.SweepCurve(qr.Option, qr.OrderDirection);
@@ -317,30 +318,76 @@ namespace QuantConnect.Algorithm.CSharp.Core
 
             double modelIv = ivs.IV(qr.Option);
             OptionContractWrap ocw = OptionContractWrap.E(this, qr.Option, Time.Date);
-            double kfPriceMid = qr.OrderDirection switch
-            {
-                OrderDirection.Buy => ocw.NPV(modelIv, null),
-                OrderDirection.Sell => ocw.NPV(modelIv, null),
-                _ => throw new ArgumentException($"Unknown order direction {qr.OrderDirection}")
-            };
+            // One NPV, not two: kfPriceMid and kfPriceWSpread were the SAME expression in both
+            // branches, so every surface quote paid twice for an identical FD solve (117k calls in the
+            // 5-hour AMAT run, ~430s of pricer time).
+            double kfPriceMid = ocw.NPV(modelIv, null);
             //kfPriceWSpread = qr.OrderDirection switch
             //{
             //    OrderDirection.Buy => (decimal)ocw.NPV(modelIV - ((double)ivMeanSpread) / 2, null),
             //    OrderDirection.Sell => (decimal)ocw.NPV(modelIV + ((double)ivMeanSpread) / 2, null),
             //    _ => throw new ArgumentException($"Unknown order direction {qr.OrderDirection}")
             //};
-            double kfPriceWSpread = qr.OrderDirection switch
-            {
-                OrderDirection.Buy => ocw.NPV(modelIv, null),
-                OrderDirection.Sell => ocw.NPV(modelIv, null),
-                _ => throw new ArgumentException($"Unknown order direction {qr.OrderDirection}")
-            };
+            double kfPriceWSpread = kfPriceMid;   // spread widening is not modelled here (and was never applied)
             Log($"{Time} GetSurfaceQuote(): direction={qr.OrderDirection} option={qr.Option}, kfPriceMid={kfPriceMid:0.0000}, kfModelIV={modelIv:0.00}, kfPriceWSpread={kfPriceWSpread:0.0000}, bidPrice={qr.Option.BidPrice}, bidIV={IvBid(qr.Option):0.00}, askPrice={qr.Option.AskPrice}, askIV={IvAsk(qr.Option):0.00}, spot={MidPrice(qr.Option.Underlying.Symbol)}");
-            return (decimal?)kfPriceWSpread;
+            // Decimal has a much narrower range than double: a NaN/Inf/huge model price used to throw
+            // OverflowException inside System.Decimal here, on the ORDER EVENT path, which took the whole
+            // run down (AMAT backtest 2026-11-18 16:48:19, GetSurfaceQuote:339). No price is a valid
+            // answer - the callers fall back to the sweep/model price - so return null instead.
+            decimal priceDecimal = Statics.SafeDecimal(kfPriceWSpread);
+            if (priceDecimal <= 0)
+            {
+                LogOncePerDay($"GetSurfaceQuote:badPrice:{qr.Option.Symbol.Value}",
+                    $"{Time} GetSurfaceQuote: {qr.Option.Symbol.Value} unusable model price (mid={kfPriceMid}, wSpread={kfPriceWSpread}, iv={modelIv:0.000}) - no quote.");
+                return null;
+            }
+            return priceDecimal;
         }
 
 
+        private readonly Dictionary<Symbol, IOrderPlacementStrategy> _orderPlacement = new();
+
+        /// <summary>
+        /// The placement strategy for this underlying, resolved once from <c>OrderPlacement</c>
+        /// ("sweep" = production, "test" = fixed fraction of the spread). This is the single fork point:
+        /// everything below it is the price pipeline, and a study that does not need that pipeline never
+        /// enters it.
+        /// </summary>
+        internal IOrderPlacementStrategy OrderPlacementFor(Symbol underlying)
+        {
+            if (_orderPlacement.TryGetValue(underlying, out IOrderPlacementStrategy existing)) return existing;
+
+            string mode = "sweep";
+            if (Cfg.OrderPlacement != null)
+            {
+                if (!Cfg.OrderPlacement.TryGetValue(underlying.Value, out mode) &&
+                    !Cfg.OrderPlacement.TryGetValue(CfgDefault, out mode))
+                {
+                    mode = "sweep";
+                }
+            }
+
+            IOrderPlacementStrategy strategy = string.Equals(mode, "test", StringComparison.OrdinalIgnoreCase)
+                ? new TestSpreadOrderPlacement(Cfg.TestPlacementBuySpreadFraction, Cfg.TestPlacementSellSpreadFraction)
+                : new SweepOrderPlacement(this);
+
+            _orderPlacement[underlying] = strategy;
+            Log($"{Time} OrderPlacement: {underlying.Value} -> {strategy.Name}");
+            return strategy;
+        }
+
         internal Quote<Option> GetQuote(QuoteRequest<Option> qr)
+        {
+            IOrderPlacementStrategy placement = OrderPlacementFor(qr.Underlying);
+
+            decimal price = placement.Price(qr);
+            decimal priceRounded = RoundTick(price, TickSize(qr.Symbol), qr.OrderDirection == OrderDirection.Sell);
+            double ivPrice = placement.Iv(qr, priceRounded);
+            return new Quote<Option>(qr.Option, qr.Quantity, priceRounded, ivPrice, qr.UtilityOrder, null, 0);
+        }
+
+        /// <summary>Production price pipeline: the per-regime pricing strategy (surface model + sweep + buffer).</summary>
+        internal decimal PriceViaPricingStrategy(QuoteRequest<Option> qr)
         {
             // Lazy registration. The dictionary is seeded from Cfg.Ticker strings, whose implicit
             // string->Symbol conversion can produce a different SID than the Symbol carried by the
@@ -357,12 +404,11 @@ namespace QuantConnect.Algorithm.CSharp.Core
                     $"{string.Join(", ", PricingStrategy.Keys.Select(k => k.Value + "/" + k.ID))}.");
             }
 
-            decimal price = pricingStrategy(qr);
-
-            // Defensive rounding and adjustments
-            decimal priceRounded = RoundTick(price, TickSize(qr.Symbol), qr.OrderDirection == OrderDirection.Sell);
-            double ivPrice = OptionContractWrap.E(this, qr.Option, Time.Date).IV(price, MidPrice(qr.Symbol.Underlying), 0.001);
-            return new Quote<Option>(qr.Option, qr.Quantity, priceRounded, ivPrice, qr.UtilityOrder, null, 0);
+            return pricingStrategy(qr);
         }
+
+        /// <summary>IV recorded on a quote: the inversion attribution and the logs expect.</summary>
+        internal double QuoteIv(QuoteRequest<Option> qr, decimal priceRounded) =>
+            OptionContractWrap.E(this, qr.Option, Time.Date).IV(priceRounded, MidPrice(qr.Symbol.Underlying), 0.001);
     }
 }

@@ -15,6 +15,21 @@ message TargetPortfolioPb {
   double objective = 3;
   map<string, double> ivs = 4;
   ResultStressTestDsPb result_stress_test_ds = 5;
+  // The solver's marginal utility per option contract, keyed by the same contract symbol as
+  // `holdings`. Empty for the pre-earnings vega profile.
+  map<string, double> marginal_utility = 6;
+  // The solver's signed equity hedge, shares. Separate from `holdings` because Lean's target
+  // holdings path is option-only; the value is carried for the equity leg and telemetry.
+  double equity = 7;
+  // Total decomposed utility of the solver's book. `objective` is kept as the ranking field.
+  double total_utility = 8;
+}
+
+// Which payout profile the caller wants. 0 is the pre-earnings vega-capture MILP, so an old
+// client that does not set the field keeps today's behaviour.
+enum ProfilePb {
+  VEGA_CAPTURE = 0;
+  THETA_CAPTURE = 1;
 }
 
 message RequestTargetPortfoliosPb {
@@ -27,12 +42,32 @@ message RequestTargetPortfoliosPb {
   repeated SSVIParamsPb params = 6;
   repeated string scoped_symbols = 7;
   AlgoModePb algo_mode = 8;
+  ProfilePb profile = 9;
+  // Initial-margin budget for the theta profile, USD. 0 = solver default.
+  double theta_margin_budget = 10;
+  // +/-log-spot range the CVaR requirement is measured over. 0 = solver default.
+  double theta_margin_scan = 11;
+  // Corner/wing width as quantiles of the underlying's gap distribution, and the lookback used to
+  // measure it. One source of truth: the same numbers go to the stress-test request, so the book's
+  // constraints and the EOD hedge are described at the same shock distance.
+  double corner_sigma = 12;
+  double wing_sigma = 13;
+  int32 gap_window_days = 14;
+  // Maximum number of portfolios Mind should return. 0 = server default (env cap).
+  int32 n_portfolios = 15;
+  // Stress method used for the nested ResultStressTestDsPb. THETA_TARGET measures delta at the
+  // solver's corner+ / corner- nodes; EARNINGS keeps the pre-earnings methodology.
+  StressTestMethodPb stress_test_method = 16;
 }
 
 message ResponseTargetPortfoliosPb {
   string ts = 1;
-  string underlying = 2;  
-  repeated TargetPortfolioPb target_portfolios = 3;  
+  string underlying = 2;
+  repeated TargetPortfolioPb target_portfolios = 3;
   bool is_last_transmission = 4;
   uint32 elapsed_ms = 5;
+  // Echo of the request's profile, so the consumer does not have to remember what it asked for.
+  ProfilePb profile = 6;
+  // Echo of the stress method used for the nested stress results.
+  StressTestMethodPb stress_test_method = 7;
 }

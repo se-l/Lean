@@ -46,7 +46,6 @@ namespace QuantConnect.Algorithm.CSharp.MarketMaking
         public Dictionary<string, decimal> MaxOptionOrderQuantity { get; set; }
         public Dictionary<string, decimal> TargetMaxEquityPositionUSD { get; set; }
         public Dictionary<string, decimal> SignalQuantityFraction { get; set; }
-        public Dictionary<string, decimal> TargetMarginAsFractionOfNLV { get; set; }
         public Dictionary<string, double> MarginUtilScaleFactor { get; set; }
         public int MinSubmitRequestsUnprocessedBlockingSubmit { get; set; }
         public int MinCancelRequestsUnprocessedBlockingSubmit { get; set; }

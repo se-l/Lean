@@ -1,8 +1,10 @@
 using QuantConnect.Orders.Fills;
 using QuantConnect.Orders;
 using System;
+using QuantConnect.Logging;
 using QuantConnect.Orders.Fees;
 using QuantConnect.Securities;
+using QuantConnect.Securities.Option;
 using QuantConnect.Data.Market;
 using System.Collections.Generic;
 
@@ -11,6 +13,59 @@ namespace QuantConnect.Algorithm.CSharp.Core.RealityModeling
     public class FillModelMine : ImmediateFillModel
     {
         public FillModelMine() { }
+
+        /// <summary>
+        /// A market order must never fill at a non-positive price.
+        ///
+        /// The expiry path queues a market order and THEN clears the security cache:
+        /// Foundations.ApplyToPosition -> RemoveSecurity -> Liquidate() (tag "Liquidated") ->
+        /// security.Cache.Reset(). The order is processed after the reset, so asset.Price (and
+        /// GetPrices' fallback) is 0 and the base ImmediateFillModel fills it at 0. Closing a SHORT
+        /// deep-ITM option at 0 books its entire value as PnL — CRWD 2026-06-12 booked +52,945 on
+        /// 3x 865-strike puts (worth 176.5), and the 16 zero-price fills that session account for
+        /// the whole +69k of the run's PnLClose. A limit order is safe here (its price is the
+        /// limit); only market orders hit this.
+        ///
+        /// An option at or past its expiry settles at intrinsic value — 0 for an OTM, which is the
+        /// correct settlement, not an invented price. Anything else with no price is left unfilled
+        /// rather than filled at a price we made up.
+        /// </summary>
+        public override OrderEvent MarketFill(Security asset, MarketOrder order)
+        {
+            OrderEvent fill = base.MarketFill(asset, order);
+            if (fill.Status != OrderStatus.Filled || fill.FillPrice > 0) return fill;
+
+            decimal settlement = ExpirySettlementPrice(asset);
+            if (settlement < 0)
+            {
+                Log.Trace($"{asset.LocalTime} FillModelMine.MarketFill: no price for {order.Direction} " +
+                    $"{order.Quantity} {asset.Symbol} (Price={asset.Price}); not filled rather than filled at 0.");
+                fill.Status = OrderStatus.None;
+                fill.FillQuantity = 0;
+                return fill;
+            }
+
+            Log.Trace($"{asset.LocalTime} FillModelMine.MarketFill: {asset.Symbol} has no price " +
+                $"(cache reset on expiry), settling {order.Direction} {order.Quantity} at intrinsic " +
+                $"{settlement} instead of 0.");
+            fill.FillPrice = settlement;
+            return fill;
+        }
+
+        /// <summary>
+        /// Intrinsic settlement value of an option at or past its expiry, or -1 when the asset is
+        /// not an expiring option and the caller must not invent a price.
+        /// </summary>
+        private static decimal ExpirySettlementPrice(Security asset)
+        {
+            if (!(asset is Option option)) return -1;
+            if (option.Symbol.ID.Date.Date > option.LocalTime.Date) return -1;
+
+            decimal underlying = option.Underlying.Price;
+            if (underlying <= 0) return -1;
+
+            return option.GetIntrinsicValue(underlying);
+        }
 
         public override OrderEvent LimitFill(Security asset, LimitOrder order)
         {
@@ -45,6 +100,25 @@ namespace QuantConnect.Algorithm.CSharp.Core.RealityModeling
             // do not fill on stale data
             if (pricesEndTime <= order.Time) return fill;
 
+            // ── equities: reaching the mid is a fill ─────────────────────────────
+            // The equity hedge is a marketable limit; waiting for the touch meant the order was
+            // re-priced every couple of seconds ("Price not good 493.19 -> 493.20 -> 493.35 ...")
+            // while the 222-share hedge sat unfilled, and every update is latency and noise with no
+            // economic content. A limit at or through mid fills at mid, immediately.
+            if (asset.Type == SecurityType.Equity)
+            {
+                decimal mid = (asset.BidPrice + asset.AskPrice) / 2m;
+                bool crossed = orderDirection == OrderDirection.Buy ? limitPrice >= mid
+                                                                    : limitPrice <= mid;
+                if (mid > 0 && crossed)
+                {
+                    fill.Status = OrderStatus.Filled;
+                    fill.FillPrice = mid;
+                    fill.FillQuantity = quantity;
+                    return fill;
+                }
+            }
+
             //-> Valid Live/Model Order:
             switch (orderDirection)
             {
@@ -60,7 +134,10 @@ namespace QuantConnect.Algorithm.CSharp.Core.RealityModeling
                         // fill at the worse price this bar or the limit price, this allows far out of the money limits
                         // to be executed properly
                         //fill.FillPrice = Math.Min(prices.High, limitPrice);
-                        fill.FillPrice = limitPrice;
+                        // Fill at the TOUCH, never worse: a buy limit at or through the ask executes at
+                        // the ask, not at its own limit. Filling at limitPrice paid 2.16 against an ask of
+                        // 2.11 (Delta2Mid -0.25) — beyond NBBO, and a systematic P&L leak on every rebalance.
+                        fill.FillPrice = asset.AskPrice > 0 ? asset.AskPrice : limitPrice;
                         // assume the order completely filled
                         fill.FillQuantity = quantity;
                     }
@@ -77,7 +154,8 @@ namespace QuantConnect.Algorithm.CSharp.Core.RealityModeling
                         // fill at the worse price this bar or the limit price, this allows far out of the money limits
                         // to be executed properly
                         //fill.FillPrice = Math.Max(prices.Low, limitPrice);
-                        fill.FillPrice = limitPrice;
+                        // Symmetric: a sell limit at or through the bid executes at the bid.
+                        fill.FillPrice = asset.BidPrice > 0 ? asset.BidPrice : limitPrice;
                         // assume the order completely filled
                         fill.FillQuantity = quantity;
                     }

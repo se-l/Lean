@@ -5,7 +5,7 @@ option csharp_namespace = "QuantConnect.Algorithm.CSharp.Core.IO";
 
 message CmdCancelOID {
 
-  int32 oid = 1;
+    int32 oid = 1;
 
 }
 

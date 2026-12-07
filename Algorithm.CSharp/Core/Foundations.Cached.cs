@@ -71,7 +71,9 @@ namespace QuantConnect.Algorithm.CSharp.Core
         /// </summary>
         private void GetHedgeOptionWithUnderlying(Symbol symbol)
         {
-            if (IsWarmingUp || !IsMyMarketOpen(symbolSubscribed)) return;
+            // The open offset (config MinutesBeforeMarketOpenHedgeDeltaFlat) is what lets the 09:15
+            // pre-market hedge through: without it every hedge path returns early until 09:30.
+            if (IsWarmingUp || !IsMyMarketOpen(symbolSubscribed, TimeSpan.FromMinutes(-Cfg.MinutesBeforeMarketOpenHedgeDeltaFlat))) return;
 
             Symbol underlying = Underlying(symbol);
 
@@ -215,6 +217,35 @@ namespace QuantConnect.Algorithm.CSharp.Core
             return direction == OrderDirection.Buy ? buy : sell;
         }
 
+        /// <summary>
+        /// Gamma-driven delta band: the width is the delta drift expected over the rehedge horizon, not a
+        /// hand-set intercept. Between hedges delta moves about Gamma * dS, and dS over `h` scales with
+        /// sigma * sqrt(h), so the band tracks dollar gamma instead of being linear in it.
+        /// `floor` keeps the smallest worthwhile trade above the fixed commission.
+        /// </summary>
+        public decimal GammaBandThreshold(Symbol underlying)
+        {
+            decimal intercept = Cfg.TotalDeltaHedgeThresholdIntercept.TryGetValue(underlying.Value, out decimal i) ? i : Cfg.TotalDeltaHedgeThresholdIntercept[CfgDefault];
+            if (!string.Equals(Cfg.HedgeBandModeFor(underlying.Value), "gamma", StringComparison.OrdinalIgnoreCase))
+            {
+                decimal gammaFactor = Cfg.TotalDeltaHedgeThresholdGammaFactor.TryGetValue(underlying.Value, out decimal g) ? g : Cfg.TotalDeltaHedgeThresholdGammaFactor[CfgDefault];
+                return intercept + Math.Abs(gammaFactor * PfRisk.RiskByUnderlying(underlying, Metric.GammaTotal));
+            }
+
+            double sigma = Convert.ToDouble(Securities[underlying].VolatilityModel.Volatility);
+            if (!(sigma > 0) || !double.IsFinite(sigma)) return intercept;
+
+            double horizonMinutes = Cfg.HedgeBandHorizonMinutesFor(underlying.Value);
+            double beta = Cfg.HedgeBandBetaFor(underlying.Value);
+            double drift = sigma * Math.Sqrt(Math.Max(horizonMinutes, 0) / (390.0 * 60.0));   // sqrt(fraction of session)
+            double dollarGamma = Convert.ToDouble(PfRisk.RiskByUnderlying(underlying, Metric.GammaTotal)) * Convert.ToDouble(MidPrice(underlying));
+            double band = beta > 0 ? Math.Abs(dollarGamma) * drift / beta : 0;
+
+            decimal floor = Math.Max(intercept, 1m);
+            decimal cap = Math.Max(floor, intercept * 10m);
+            return Math.Clamp((decimal)band, floor, cap);
+        }
+
         public void ExecuteHedge(Symbol symbol, decimal quantity, OrderType? orderType = null)
         {
             Equity equity = (Equity)Securities[symbol];
@@ -229,12 +260,12 @@ namespace QuantConnect.Algorithm.CSharp.Core
                 Log($"{Time} ExecuteHedge: Not hedging {equity} because quantity={quantity}.");
                 return;
             }
-            if (!HasSsviSurface(symbol))
+            if (!HasSsviSurface(symbol, out string reason))
             {
                 // Greeks need the surface. Without it the delta that produced `quantity` is the equity
                 // leg plus zeros — hedging on that is what put a wrong hedge out on the first second of
                 // live, before the first calibration arrived.
-                Log($"{Time} ExecuteHedge: Not hedging {equity} because no SSVI surface is present yet (requested quantity={quantity}).");
+                Log($"{Time} ExecuteHedge: Not hedging {equity}: {reason} (requested quantity={quantity}).");
                 return;
             }
 

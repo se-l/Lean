@@ -99,6 +99,8 @@ namespace QuantConnect.Lean.DataSource.R2
             public Dictionary<string, (int Offset, int Count)> Slices;
             public long RowCount;
             public long LastUsed;
+            /// <summary>The chain-day this batch holds; eviction never touches the replay session or later.</summary>
+            public DateTime Day;
         }
 
         /// <summary>One cached (table, day, symbol) read — the per-contract fallback path.</summary>
@@ -109,12 +111,34 @@ namespace QuantConnect.Lean.DataSource.R2
             public long LastUsed;
         }
 
+        /// <summary>
+        /// One chain-day's preflight: symbol -> row count, plus the day's total.
+        ///
+        /// This is the same cheap aggregate the batch used to size its flat array
+        /// (<c>SELECT symbol, count(*) … GROUP BY symbol</c>, ~1-2 s on a 6-10M-row day because the
+        /// symbol prefix prunes row groups). Cached, it doubles as the day's PRESENCE index: a
+        /// contract it does not name has no rows that session, so there is nothing to read and —
+        /// the point — nothing to batch. That gate is what stops a contract with no quotes for
+        /// weeks from building a full chain-day for every future session it scans past.
+        /// </summary>
+        private sealed class ChainIndex
+        {
+            public Dictionary<string, int> Counts;
+            public long Total;
+            public long LastUsed;
+        }
+
         private readonly Dictionary<string, BatchEntry> _dayBatches = new Dictionary<string, BatchEntry>(StringComparer.Ordinal);
         private readonly Dictionary<string, object> _batchGates = new Dictionary<string, object>(StringComparer.Ordinal);
         private readonly Dictionary<string, SymbolEntry> _symbolRows = new Dictionary<string, SymbolEntry>(StringComparer.Ordinal);
+        /// <summary>Preflight counts per (table, day, underlying) — presence index and batch sizing.</summary>
+        private readonly Dictionary<string, ChainIndex> _chainIndexes = new Dictionary<string, ChainIndex>(StringComparer.Ordinal);
+        /// <summary>Contracts that have asked for each (table, day, underlying) since it was last built.</summary>
+        private readonly Dictionary<string, HashSet<string>> _chainAskers = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
         private long _batchRows;
         private long _symbolRowCount;
         private long _symbolIndexRows;
+        private long _chainIndexSymbols;
 
         /// <summary>
         /// Chain-batch counters, read by the history provider to label each request as
@@ -123,12 +147,87 @@ namespace QuantConnect.Lean.DataSource.R2
         /// </summary>
         public int BatchHits;
         public int BatchMisses;
+        /// <summary>
+        /// The session the replay is actually in — the OLDEST day any live subscription enumerator
+        /// is working on, which is the same floor the engine's own synchronizer uses.
+        ///
+        /// It must not be the day an enumerator happens to be reading: a subscription whose
+        /// contract has no quotes today reads ahead to the next session that has any, and raising
+        /// the floor to that future day would make the session being replayed evictable — the
+        /// reload-thrash this pin exists to prevent. Enumerators register with
+        /// <see cref="BeginReplay"/> and report their day through <see cref="AdvanceReplay"/>, so
+        /// the floor is the slowest of them, never the fastest.
+        /// </summary>
+        public DateTime SessionDate => _sessionDate;
+
+        private DateTime _sessionDate = DateTime.MinValue;
+        private readonly Dictionary<long, DateTime> _replays = new Dictionary<long, DateTime>();
+        private long _replaySequence;
+
+        /// <summary>Register a feed enumerator with the session floor; dispose by EndReplay.</summary>
+        public long BeginReplay()
+        {
+            lock (_replays)
+            {
+                var id = ++_replaySequence;
+                _replays[id] = DateTime.MaxValue;
+                return id;
+            }
+        }
+
+        /// <summary>Report the day a registered enumerator is working on.</summary>
+        public void AdvanceReplay(long id, DateTime dayUtc)
+        {
+            lock (_replays)
+            {
+                if (!_replays.ContainsKey(id))
+                {
+                    return;
+                }
+                _replays[id] = dayUtc.Date;
+                RecomputeSessionLocked();
+            }
+        }
+
+        /// <summary>Drop a finished enumerator's day from the floor.</summary>
+        public void EndReplay(long id)
+        {
+            lock (_replays)
+            {
+                if (_replays.Remove(id))
+                {
+                    RecomputeSessionLocked();
+                }
+            }
+        }
+
+        private void RecomputeSessionLocked()
+        {
+            var oldest = DateTime.MaxValue;
+            foreach (var day in _replays.Values)
+            {
+                if (day < oldest)
+                {
+                    oldest = day;
+                }
+            }
+            _sessionDate = oldest == DateTime.MaxValue ? DateTime.MinValue : oldest;
+        }
+
+        /// <summary>How often a chain batch had to be loaded a second time (evicted and re-read).</summary>
+        public int BatchReloads;
+
+        private readonly Dictionary<string, int> _batchLoads = new Dictionary<string, int>(StringComparer.Ordinal);
+        private bool _overBudgetWarned;
+
         private readonly object _daysGate = new object();
         private readonly int _cacheMaxEntries;
         private readonly long _symbolIndexMaxRows;
         private readonly long _batchMaxRows;
         private readonly long _batchCacheMaxRows;
         private readonly long _symbolCacheMaxRows;
+        private readonly int _batchMinAskers;
+        private readonly long _chainIndexMaxSymbols;
         private long _dayClock;
 
         /// <summary>
@@ -170,8 +269,17 @@ namespace QuantConnect.Lean.DataSource.R2
             // option_quote_bar_second 7,369,009 rows for one underlying-day; the batch is gated by
             // a pre-flight count(*) and abandoned above this budget.
             _batchMaxRows = Setting("batch-max-rows", 12_000_000L);
-            _batchCacheMaxRows = Setting("batch-cache-max-rows", 12_000_000L);
+            // Sized for several replay days at once: one option_quote_bar_second chain-day is ~10M rows,
+            // so the old 12M budget could not hold today plus yesterday and thrashed.
+            _batchCacheMaxRows = Setting("batch-cache-max-rows", 60_000_000L);
             _symbolCacheMaxRows = Setting("symbol-cache-max-rows", 8_000_000L);
+            // How many distinct contracts must ask for the same (table, day, underlying) before the
+            // whole chain-day is worth a 6-10M-row scan. One contract reading ahead to a future
+            // session must not pay for a day the rest of the chain has not reached yet.
+            _batchMinAskers = Math.Max(1, Setting("batch-min-askers", 2));
+            // Symbols held across the preflight indexes. One chain-day names ~8-18k contracts, so
+            // this holds a couple of months of scanned days without crowding the row caches.
+            _chainIndexMaxSymbols = Setting("chain-index-max-symbols", 2_000_000L);
 
             _trino = new TrinoSession(
                 _coordinator,
@@ -442,38 +550,47 @@ namespace QuantConnect.Lean.DataSource.R2
                     var started = Stopwatch.StartNew();
                     BatchMisses++;
 
-                    // Exact per-contract counts: size the flat array once, no growth copies. Iceberg
-                    // answers this from metadata in ~1 s even for a 7.4M-row chain-day (measured).
-                    var capacities = new Dictionary<string, int>(StringComparer.Ordinal);
-                    long total = 0;
-                    foreach (var row in Rows(
-                                 $"SELECT symbol, count(*) FROM {source} WHERE {where} GROUP BY symbol;"))
+                    // The preflight aggregate is both the batch's size and the day's PRESENCE index.
+                    // It is cached per (table, day, underlying) and costs ~1-2 s against the 6-10M
+                    // rows the batch itself reads. A contract it does not name has nothing to read
+                    // that session — answer empty, with no scan and no batch. This is what stops a
+                    // contract with no quotes for weeks from building a full chain-day for every
+                    // future session its enumerator scans past.
+                    var index = ChainIndexFor(key, table, day, root, source, where);
+                    if (!index.Counts.TryGetValue(ticker, out var tickerRows) || tickerRows == 0)
                     {
-                        if (row.Length < 2 || string.IsNullOrEmpty(row[0]) ||
-                            !int.TryParse(row[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out var n))
-                        {
-                            continue;
-                        }
-                        capacities[row[0]] = n;
-                        total += n;
+                        return Empty<TRow>();
                     }
 
-                    if (total > _batchMaxRows)
+                    if (index.Total > _batchMaxRows)
                     {
                         Log.Trace($"R2LocalCatalog: chain batch {table} {day} {root} estimated " +
-                                  $"{total} rows (> {_batchMaxRows}) — not cached, reads stay per contract.");
-                        StoreBatch(key, null, null, 0);
+                                  $"{index.Total} rows (> {_batchMaxRows}) — not cached, reads stay per contract.");
+                        StoreBatch(key, null, null, 0, dayUtc);
                         return null;
                     }
 
-                    if (total == 0)
+                    // Never batch a session the replay has not reached. A read-ahead day is asked for
+                    // by a handful of contracts at most, and a whole-chain-day scan there buys
+                    // nothing while evicting the session actually being replayed: per-contract
+                    // reads answer it in ~1 s each. An unknown floor (no live enumerator yet, e.g.
+                    // an initialization warmup) fails open to batching as before.
+                    if (SessionDate != DateTime.MinValue && dayUtc.Date > SessionDate)
                     {
-                        var empty = new R2Batch<TRow>(Array.Empty<TRow>(),
-                            new Dictionary<string, (int Offset, int Count)>(StringComparer.Ordinal));
-                        StoreBatch(key, empty.FlatArray, empty.Slices, 0);
-                        return empty;
+                        return null;
                     }
 
+                    // Batch only when the chain actually asks for this day. A subscription reading
+                    // ahead to a future session (its contract has no quotes today) is ONE asker;
+                    // paying a whole-chain-day scan there bought nothing and evicted the session
+                    // being replayed. The second contract of the day builds it exactly as before.
+                    if (NoteChainAsker(key, ticker) < _batchMinAskers)
+                    {
+                        return null;
+                    }
+
+                    var capacities = index.Counts;
+                    var total = index.Total;
                     var flat = new TRow[total];
                     var slices = new Dictionary<string, (int Offset, int Count)>(capacities.Count,
                         StringComparer.Ordinal);
@@ -569,7 +686,7 @@ namespace QuantConnect.Lean.DataSource.R2
                         GC.Collect(2, GCCollectionMode.Forced, blocking: true, compacting: true);
                     }
 
-                    StoreBatch(key, flat, slices, write);
+                    StoreBatch(key, flat, slices, write, dayUtc);
                     Log.Trace($"R2LocalCatalog: chain batch {table} {day} {root}: " +
                               $"{slices.Count} symbols, {write} rows" +
                               $"{(rejected > 0 ? $" ({rejected} unparseable)" : string.Empty)} in " +
@@ -583,7 +700,7 @@ namespace QuantConnect.Lean.DataSource.R2
                     // of the run reads per contract instead of retrying.
                     Log.Trace($"R2LocalCatalog: chain batch {table} {day} {root} ran out of memory — " +
                               "not cached, reads stay per contract.");
-                    StoreBatch(key, null, null, 0);
+                    StoreBatch(key, null, null, 0, dayUtc);
                     GC.Collect();
                     return null;
                 }
@@ -655,10 +772,27 @@ namespace QuantConnect.Lean.DataSource.R2
         }
 
         private void StoreBatch(string key, Array flat,
-            Dictionary<string, (int Offset, int Count)> slices, long rowCount)
+            Dictionary<string, (int Offset, int Count)> slices, long rowCount, DateTime dayUtc)
         {
             lock (_daysGate)
             {
+                if (_batchLoads.TryGetValue(key, out int loads))
+                {
+                    _batchLoads[key] = ++loads;
+                    BatchReloads++;
+                    // Loud on purpose: this is the failure mode that made a 15-minute period take ten
+                    // minutes — the same chain-day loaded over and over because the cache dropped it.
+                    Log.Trace($"R2LocalCatalog: RELOAD chain batch {key.Replace('\n', '/')} (load #{loads + 1}) — " +
+                              $"it had been evicted; cache now {_dayBatches.Count} chain-days, {_batchRows} rows.");
+                }
+                else
+                {
+                    _batchLoads[key] = 0;
+                }
+
+                // The chain-day is answered now; the asker set has done its job.
+                _chainAskers.Remove(key);
+
                 if (_dayBatches.TryGetValue(key, out var existing))
                 {
                     _batchRows -= existing.RowCount;
@@ -668,23 +802,109 @@ namespace QuantConnect.Lean.DataSource.R2
                     Flat = flat,
                     Slices = slices,
                     RowCount = rowCount,
-                    LastUsed = ++_dayClock
+                    LastUsed = ++_dayClock,
+                    Day = dayUtc.Date
                 };
                 _batchRows += rowCount;
                 EvictBatchesLocked();
             }
         }
 
-        /// <summary>LRU over chain-days on the shared entry/row budgets.</summary>
-        private void EvictBatchesLocked()
+        /// <summary>
+        /// Empty answer for a contract the preflight does not name on this day. Returned as a batch
+        /// (an empty slice) so the caller never falls through to the per-contract scan.
+        /// </summary>
+        private static readonly Dictionary<string, (int Offset, int Count)> NoSlices =
+            new Dictionary<string, (int Offset, int Count)>(StringComparer.Ordinal);
+
+        private static R2Batch<TRow> Empty<TRow>()
+        {
+            return new R2Batch<TRow>(Array.Empty<TRow>(), NoSlices);
+        }
+
+        /// <summary>
+        /// The preflight counts for one (table, day, underlying), built once and cached. It is the
+        /// batch's exact array size AND the day's presence index — see <see cref="ChainIndex"/>.
+        /// </summary>
+        private ChainIndex ChainIndexFor(string key, string table, string day, string root,
+            string source, string where)
+        {
+            lock (_daysGate)
+            {
+                if (_chainIndexes.TryGetValue(key, out var known))
+                {
+                    known.LastUsed = ++_dayClock;
+                    return known;
+                }
+            }
+
+            var counts = new Dictionary<string, int>(StringComparer.Ordinal);
+            long total = 0;
+            var watch = Stopwatch.StartNew();
+            foreach (var row in Rows($"SELECT symbol, count(*) FROM {source} WHERE {where} GROUP BY symbol;"))
+            {
+                if (row.Length < 2 || string.IsNullOrEmpty(row[0]) ||
+                    !int.TryParse(row[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out var n))
+                {
+                    continue;
+                }
+                counts[row[0]] = n;
+                total += n;
+            }
+
+            var index = new ChainIndex { Counts = counts, Total = total, LastUsed = ++_dayClock };
+            lock (_daysGate)
+            {
+                if (_chainIndexes.TryGetValue(key, out var raced))
+                {
+                    raced.LastUsed = ++_dayClock;
+                    return raced;
+                }
+                _chainIndexes[key] = index;
+                _chainIndexSymbols += counts.Count;
+                EvictChainIndexesLocked();
+            }
+
+            // One line per chain-day ever preflighted: the presence index is what makes a
+            // no-data contract's forward scan cheap, so its cost belongs in the log.
+            Log.Trace($"R2LocalCatalog: chain index {table} {day} {root}: " +
+                      $"{counts.Count} symbols, {total} rows in {watch.ElapsedMilliseconds} ms.");
+            return index;
+        }
+
+        /// <summary>
+        /// Count the distinct contracts that have asked for this chain-day. Below the configured
+        /// minimum the caller reads its own contract; the batch is not worth a whole-day scan.
+        /// </summary>
+        private int NoteChainAsker(string key, string ticker)
+        {
+            lock (_daysGate)
+            {
+                if (!_chainAskers.TryGetValue(key, out var askers))
+                {
+                    // The map only needs to remember days that are currently being considered;
+                    // a batch that loses its asker set merely waits for one more request.
+                    if (_chainAskers.Count > 512)
+                    {
+                        _chainAskers.Clear();
+                    }
+                    _chainAskers[key] = askers = new HashSet<string>(StringComparer.Ordinal);
+                }
+                askers.Add(ticker);
+                return askers.Count;
+            }
+        }
+
+        /// <summary>LRU over the preflight indexes on their symbol budget.</summary>
+        private void EvictChainIndexesLocked()
         {
             const int protectedRecent = 8;
-            while (_dayBatches.Count > _cacheMaxEntries || _batchRows > _batchCacheMaxRows)
+            while (_chainIndexes.Count > _cacheMaxEntries * 2 || _chainIndexSymbols > _chainIndexMaxSymbols)
             {
                 var cutoff = _dayClock - protectedRecent;
                 string victimKey = null;
-                BatchEntry victim = null;
-                foreach (var pair in _dayBatches)
+                ChainIndex victim = null;
+                foreach (var pair in _chainIndexes)
                 {
                     if (pair.Value.LastUsed <= cutoff && (victim == null || pair.Value.LastUsed < victim.LastUsed))
                     {
@@ -694,6 +914,52 @@ namespace QuantConnect.Lean.DataSource.R2
                 }
                 if (victim == null)
                 {
+                    return;
+                }
+                _chainIndexes.Remove(victimKey);
+                _chainIndexSymbols -= victim.Counts.Count;
+            }
+        }
+
+        /// <summary>
+        /// LRU over chain-days, but only over days the replay has already left behind.
+        ///
+        /// A 10M-row chain-day takes minutes to read, and the session that is running re-reads it on
+        /// every quote. Evicting it to make room for the next day meant the same day was reloaded
+        /// again and again (AMAT, 2026-11-19: a chain reload every ~15 minutes, ten minutes each).
+        /// The session floor makes that impossible: once the feed is replaying a day, nothing at or
+        /// after that date can be evicted, whatever the row budget says. If the pinned set alone
+        /// exceeds the budget it is kept anyway, once, with a line saying so.
+        /// </summary>
+        private void EvictBatchesLocked()
+        {
+            while (_dayBatches.Count > _cacheMaxEntries || _batchRows > _batchCacheMaxRows)
+            {
+                DateTime session = SessionDate;
+                string victimKey = null;
+                BatchEntry victim = null;
+                foreach (var pair in _dayBatches)
+                {
+                    if (session != DateTime.MinValue && pair.Value.Day >= session)
+                    {
+                        continue;   // the session being replayed, or a day still ahead of it
+                    }
+                    if (victim == null || pair.Value.LastUsed < victim.LastUsed)
+                    {
+                        victim = pair.Value;
+                        victimKey = pair.Key;
+                    }
+                }
+                if (victim == null)
+                {
+                    if (_batchRows > _batchCacheMaxRows && !_overBudgetWarned)
+                    {
+                        _overBudgetWarned = true;
+                        Log.Trace($"R2LocalCatalog: chain cache over budget ({_dayBatches.Count} chain-days, " +
+                                  $"{_batchRows} rows) but every batch is at or after the session " +
+                                  $"{session:yyyy-MM-dd} — keeping them rather than reloading. Raise " +
+                                  $"cloudflare-r2.batch-cache-max-rows if this repeats.");
+                    }
                     return;
                 }
                 _dayBatches.Remove(victimKey);
@@ -885,9 +1151,12 @@ namespace QuantConnect.Lean.DataSource.R2
                 _daySymbols.Clear();
                 _dayBatches.Clear();
                 _symbolRows.Clear();
+                _chainIndexes.Clear();
+                _chainAskers.Clear();
                 _batchRows = 0;
                 _symbolRowCount = 0;
                 _symbolIndexRows = 0;
+                _chainIndexSymbols = 0;
             }
             _trino.Dispose();
         }

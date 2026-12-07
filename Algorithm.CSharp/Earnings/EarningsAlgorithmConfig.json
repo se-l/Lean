@@ -1,17 +1,12 @@
 {
-  "StartDate": "2026-08-11",
-  "EndDate": "2026-08-12",
-  "Ticker": [ "CRWV" ],
+  "StartDate": "2026-08-17",
+  "EndDate": "2026-08-28",
+  "Ticker": [ "AMAT" ],
   "MQHost": "127.0.0.1",
   "MQPort": 5672,
   "MQVirtualHost": "dev",
   "MQUser": "rabbit",
   "MQPass": "MHO6N5BFmNGFbD587",
-  "PricerProtocol": "tcp",
-  "PricerHost": "127.0.0.1",
-  "PricerPort": 8103,
-  "PricerCacheEnabled": false,
-  "PricerCacheVHost": "dev",
   "EarningsEntryStartTime": {
     "_": [ 9, 45 ]
   }

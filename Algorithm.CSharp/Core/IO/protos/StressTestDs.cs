@@ -26,7 +26,7 @@ namespace QuantConnect.Algorithm.CSharp.Core.IO {
           string.Concat(
             "ChJTdHJlc3NUZXN0RHMucHJvdG8SJVF1YW50Q29ubmVjdC5BbGdvcml0aG0u",
             "Q1NoYXJwLkNvcmUuSU8aDENvbW1vbi5wcm90bxocUmVxdWVzdFNTVklDYWxp",
-            "YnJhdGlvbi5wcm90byLjAwoVUmVxdWVzdFN0cmVzc1Rlc3REc1BiEgoKAnRz",
+            "YnJhdGlvbi5wcm90byL9BAoVUmVxdWVzdFN0cmVzc1Rlc3REc1BiEgoKAnRz",
             "GAEgASgJEhIKCnVuZGVybHlpbmcYAiABKAkSXAoIaG9sZGluZ3MYAyADKAsy",
             "Si5RdWFudENvbm5lY3QuQWxnb3JpdGhtLkNTaGFycC5Db3JlLklPLlJlcXVl",
             "c3RTdHJlc3NUZXN0RHNQYi5Ib2xkaW5nc0VudHJ5El4KEW1hcmtldF9kYXRh",
@@ -34,41 +34,61 @@ namespace QuantConnect.Algorithm.CSharp.Core.IO {
             "Q29yZS5JTy5NYXJrZXREYXRhU25hcEJ5VW5kZXJseWluZ1BiEkMKBnBhcmFt",
             "cxgFIAMoCzIzLlF1YW50Q29ubmVjdC5BbGdvcml0aG0uQ1NoYXJwLkNvcmUu",
             "SU8uU1NWSVBhcmFtc1BiEkQKCWFsZ29fbW9kZRgGIAEoDjIxLlF1YW50Q29u",
-            "bmVjdC5BbGdvcml0aG0uQ1NoYXJwLkNvcmUuSU8uQWxnb01vZGVQYhphCg1I",
-            "b2xkaW5nc0VudHJ5EgsKA2tleRgBIAEoCRI/CgV2YWx1ZRgCIAEoCzIwLlF1",
-            "YW50Q29ubmVjdC5BbGdvcml0aG0uQ1NoYXJwLkNvcmUuSU8uSG9sZGluZ1Bi",
-            "OgI4ASKTBwoUUmVzdWx0U3RyZXNzVGVzdERzUGISCgoCdHMYASABKAkSEgoK",
-            "dW5kZXJseWluZxgCIAEoCRJbCghob2xkaW5ncxgDIAMoCzJJLlF1YW50Q29u",
-            "bmVjdC5BbGdvcml0aG0uQ1NoYXJwLkNvcmUuSU8uUmVzdWx0U3RyZXNzVGVz",
-            "dERzUGIuSG9sZGluZ3NFbnRyeRJYCgdkc19kbmx2GAQgAygLMkcuUXVhbnRD",
-            "b25uZWN0LkFsZ29yaXRobS5DU2hhcnAuQ29yZS5JTy5SZXN1bHRTdHJlc3NU",
-            "ZXN0RHNQYi5Ec0RubHZFbnRyeRITCgtkZWx0YV90b3RhbBgFIAEoARIdChVk",
-            "ZWx0YV90b3RhbF9hY3Jvc3NfZHMYBiABKAESFQoNd2VpZ2h0ZWRfZG5sdhgH",
-            "IAEoARJ+ChttYXJnaW5hbF91dGlsaXR5X2J5X2hvbGRpbmcYCCADKAsyWS5R",
-            "dWFudENvbm5lY3QuQWxnb3JpdGhtLkNTaGFycC5Db3JlLklPLlJlc3VsdFN0",
-            "cmVzc1Rlc3REc1BiLk1hcmdpbmFsVXRpbGl0eUJ5SG9sZGluZ0VudHJ5EhcK",
-            "D3RvdGFsX29iamVjdGl2ZRgJIAEoARKPAQokbWFyZ2luYWxfc2NhbGVkX29i",
-            "amVjdGl2ZV9ieV9ob2xkaW5nGAogAygLMmEuUXVhbnRDb25uZWN0LkFsZ29y",
-            "aXRobS5DU2hhcnAuQ29yZS5JTy5SZXN1bHRTdHJlc3NUZXN0RHNQYi5NYXJn",
-            "aW5hbFNjYWxlZE9iamVjdGl2ZUJ5SG9sZGluZ0VudHJ5EhIKCmVsYXBzZWRf",
-            "bXMYCyABKA0aYQoNSG9sZGluZ3NFbnRyeRILCgNrZXkYASABKAkSPwoFdmFs",
-            "dWUYAiABKAsyMC5RdWFudENvbm5lY3QuQWxnb3JpdGhtLkNTaGFycC5Db3Jl",
-            "LklPLkhvbGRpbmdQYjoCOAEaLQoLRHNEbmx2RW50cnkSCwoDa2V5GAEgASgJ",
-            "Eg0KBXZhbHVlGAIgASgBOgI4ARo/Ch1NYXJnaW5hbFV0aWxpdHlCeUhvbGRp",
-            "bmdFbnRyeRILCgNrZXkYASABKAkSDQoFdmFsdWUYAiABKAE6AjgBGkcKJU1h",
-            "cmdpbmFsU2NhbGVkT2JqZWN0aXZlQnlIb2xkaW5nRW50cnkSCwoDa2V5GAEg",
-            "ASgJEg0KBXZhbHVlGAIgASgBOgI4AUIoqgIlUXVhbnRDb25uZWN0LkFsZ29y",
-            "aXRobS5DU2hhcnAuQ29yZS5JT2IGcHJvdG8z"));
+            "bmVjdC5BbGdvcml0aG0uQ1NoYXJwLkNvcmUuSU8uQWxnb01vZGVQYhIUCgxj",
+            "b3JuZXJfc2lnbWEYByABKAESEgoKd2luZ19zaWdtYRgIIAEoARIXCg9nYXBf",
+            "d2luZG93X2RheXMYCSABKAUSVQoSc3RyZXNzX3Rlc3RfbWV0aG9kGAogASgO",
+            "MjkuUXVhbnRDb25uZWN0LkFsZ29yaXRobS5DU2hhcnAuQ29yZS5JTy5TdHJl",
+            "c3NUZXN0TWV0aG9kUGIaYQoNSG9sZGluZ3NFbnRyeRILCgNrZXkYASABKAkS",
+            "PwoFdmFsdWUYAiABKAsyMC5RdWFudENvbm5lY3QuQWxnb3JpdGhtLkNTaGFy",
+            "cC5Db3JlLklPLkhvbGRpbmdQYjoCOAEikwcKFFJlc3VsdFN0cmVzc1Rlc3RE",
+            "c1BiEgoKAnRzGAEgASgJEhIKCnVuZGVybHlpbmcYAiABKAkSWwoIaG9sZGlu",
+            "Z3MYAyADKAsySS5RdWFudENvbm5lY3QuQWxnb3JpdGhtLkNTaGFycC5Db3Jl",
+            "LklPLlJlc3VsdFN0cmVzc1Rlc3REc1BiLkhvbGRpbmdzRW50cnkSWAoHZHNf",
+            "ZG5sdhgEIAMoCzJHLlF1YW50Q29ubmVjdC5BbGdvcml0aG0uQ1NoYXJwLkNv",
+            "cmUuSU8uUmVzdWx0U3RyZXNzVGVzdERzUGIuRHNEbmx2RW50cnkSEwoLZGVs",
+            "dGFfdG90YWwYBSABKAESHQoVZGVsdGFfdG90YWxfYWNyb3NzX2RzGAYgASgB",
+            "EhUKDXdlaWdodGVkX2RubHYYByABKAESfgobbWFyZ2luYWxfdXRpbGl0eV9i",
+            "eV9ob2xkaW5nGAggAygLMlkuUXVhbnRDb25uZWN0LkFsZ29yaXRobS5DU2hh",
+            "cnAuQ29yZS5JTy5SZXN1bHRTdHJlc3NUZXN0RHNQYi5NYXJnaW5hbFV0aWxp",
+            "dHlCeUhvbGRpbmdFbnRyeRIXCg90b3RhbF9vYmplY3RpdmUYCSABKAESjwEK",
+            "JG1hcmdpbmFsX3NjYWxlZF9vYmplY3RpdmVfYnlfaG9sZGluZxgKIAMoCzJh",
+            "LlF1YW50Q29ubmVjdC5BbGdvcml0aG0uQ1NoYXJwLkNvcmUuSU8uUmVzdWx0",
+            "U3RyZXNzVGVzdERzUGIuTWFyZ2luYWxTY2FsZWRPYmplY3RpdmVCeUhvbGRp",
+            "bmdFbnRyeRISCgplbGFwc2VkX21zGAsgASgNGmEKDUhvbGRpbmdzRW50cnkS",
+            "CwoDa2V5GAEgASgJEj8KBXZhbHVlGAIgASgLMjAuUXVhbnRDb25uZWN0LkFs",
+            "Z29yaXRobS5DU2hhcnAuQ29yZS5JTy5Ib2xkaW5nUGI6AjgBGi0KC0RzRG5s",
+            "dkVudHJ5EgsKA2tleRgBIAEoCRINCgV2YWx1ZRgCIAEoAToCOAEaPwodTWFy",
+            "Z2luYWxVdGlsaXR5QnlIb2xkaW5nRW50cnkSCwoDa2V5GAEgASgJEg0KBXZh",
+            "bHVlGAIgASgBOgI4ARpHCiVNYXJnaW5hbFNjYWxlZE9iamVjdGl2ZUJ5SG9s",
+            "ZGluZ0VudHJ5EgsKA2tleRgBIAEoCRINCgV2YWx1ZRgCIAEoAToCOAEqNAoS",
+            "U3RyZXNzVGVzdE1ldGhvZFBiEgwKCEVBUk5JTkdTEAASEAoMVEhFVEFfVEFS",
+            "R0VUEAFCKKoCJVF1YW50Q29ubmVjdC5BbGdvcml0aG0uQ1NoYXJwLkNvcmUu",
+            "SU9iBnByb3RvMw=="));
       descriptor = pbr::FileDescriptor.FromGeneratedCode(descriptorData,
           new pbr::FileDescriptor[] { global::QuantConnect.Algorithm.CSharp.Core.IO.CommonReflection.Descriptor, global::QuantConnect.Algorithm.CSharp.Core.IO.RequestSSVICalibrationReflection.Descriptor, },
-          new pbr::GeneratedClrTypeInfo(null, null, new pbr::GeneratedClrTypeInfo[] {
-            new pbr::GeneratedClrTypeInfo(typeof(global::QuantConnect.Algorithm.CSharp.Core.IO.RequestStressTestDsPb), global::QuantConnect.Algorithm.CSharp.Core.IO.RequestStressTestDsPb.Parser, new[]{ "Ts", "Underlying", "Holdings", "MarketDataSnaps", "Params", "AlgoMode" }, null, null, null, new pbr::GeneratedClrTypeInfo[] { null, }),
+          new pbr::GeneratedClrTypeInfo(new[] {typeof(global::QuantConnect.Algorithm.CSharp.Core.IO.StressTestMethodPb), }, null, new pbr::GeneratedClrTypeInfo[] {
+            new pbr::GeneratedClrTypeInfo(typeof(global::QuantConnect.Algorithm.CSharp.Core.IO.RequestStressTestDsPb), global::QuantConnect.Algorithm.CSharp.Core.IO.RequestStressTestDsPb.Parser, new[]{ "Ts", "Underlying", "Holdings", "MarketDataSnaps", "Params", "AlgoMode", "CornerSigma", "WingSigma", "GapWindowDays", "StressTestMethod" }, null, null, null, new pbr::GeneratedClrTypeInfo[] { null, }),
             new pbr::GeneratedClrTypeInfo(typeof(global::QuantConnect.Algorithm.CSharp.Core.IO.ResultStressTestDsPb), global::QuantConnect.Algorithm.CSharp.Core.IO.ResultStressTestDsPb.Parser, new[]{ "Ts", "Underlying", "Holdings", "DsDnlv", "DeltaTotal", "DeltaTotalAcrossDs", "WeightedDnlv", "MarginalUtilityByHolding", "TotalObjective", "MarginalScaledObjectiveByHolding", "ElapsedMs" }, null, null, null, new pbr::GeneratedClrTypeInfo[] { null, null, null, null, })
           }));
     }
     #endregion
 
   }
+  #region Enums
+  /// <summary>
+  /// How the stress grid and the delta are measured.
+  ///   EARNINGS     : the existing earnings-release methodology — a dense gap range weighted by the
+  ///                  bimodal-t curve. Kept for the pre-earnings strategy.
+  ///   THETA_TARGET : the theta-capture book's own corner+ / corner- nodes, so the stress delta is
+  ///                  measured at the same shock distance the MILP constrained.
+  /// </summary>
+  public enum StressTestMethodPb {
+    [pbr::OriginalName("EARNINGS")] Earnings = 0,
+    [pbr::OriginalName("THETA_TARGET")] ThetaTarget = 1,
+  }
+
+  #endregion
+
   #region Messages
   public sealed partial class RequestStressTestDsPb : pb::IMessage<RequestStressTestDsPb>
   #if !GOOGLE_PROTOBUF_REFSTRUCT_COMPATIBILITY_MODE
@@ -110,6 +130,10 @@ namespace QuantConnect.Algorithm.CSharp.Core.IO {
       marketDataSnaps_ = other.marketDataSnaps_.Clone();
       params_ = other.params_.Clone();
       algoMode_ = other.algoMode_;
+      cornerSigma_ = other.cornerSigma_;
+      wingSigma_ = other.wingSigma_;
+      gapWindowDays_ = other.gapWindowDays_;
+      stressTestMethod_ = other.stressTestMethod_;
       _unknownFields = pb::UnknownFieldSet.Clone(other._unknownFields);
     }
 
@@ -188,6 +212,58 @@ namespace QuantConnect.Algorithm.CSharp.Core.IO {
       }
     }
 
+    /// <summary>Field number for the "corner_sigma" field.</summary>
+    public const int CornerSigmaFieldNumber = 7;
+    private double cornerSigma_;
+    /// <summary>
+    /// Same corner/wing quantiles the target-portfolio request carries: the stress grid and the book
+    /// must be measured at the same shock distance, or the EOD hedge is sized off a different profile.
+    /// </summary>
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public double CornerSigma {
+      get { return cornerSigma_; }
+      set {
+        cornerSigma_ = value;
+      }
+    }
+
+    /// <summary>Field number for the "wing_sigma" field.</summary>
+    public const int WingSigmaFieldNumber = 8;
+    private double wingSigma_;
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public double WingSigma {
+      get { return wingSigma_; }
+      set {
+        wingSigma_ = value;
+      }
+    }
+
+    /// <summary>Field number for the "gap_window_days" field.</summary>
+    public const int GapWindowDaysFieldNumber = 9;
+    private int gapWindowDays_;
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public int GapWindowDays {
+      get { return gapWindowDays_; }
+      set {
+        gapWindowDays_ = value;
+      }
+    }
+
+    /// <summary>Field number for the "stress_test_method" field.</summary>
+    public const int StressTestMethodFieldNumber = 10;
+    private global::QuantConnect.Algorithm.CSharp.Core.IO.StressTestMethodPb stressTestMethod_ = global::QuantConnect.Algorithm.CSharp.Core.IO.StressTestMethodPb.Earnings;
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public global::QuantConnect.Algorithm.CSharp.Core.IO.StressTestMethodPb StressTestMethod {
+      get { return stressTestMethod_; }
+      set {
+        stressTestMethod_ = value;
+      }
+    }
+
     [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
     [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
     public override bool Equals(object other) {
@@ -209,6 +285,10 @@ namespace QuantConnect.Algorithm.CSharp.Core.IO {
       if(!marketDataSnaps_.Equals(other.marketDataSnaps_)) return false;
       if(!params_.Equals(other.params_)) return false;
       if (AlgoMode != other.AlgoMode) return false;
+      if (!pbc::ProtobufEqualityComparers.BitwiseDoubleEqualityComparer.Equals(CornerSigma, other.CornerSigma)) return false;
+      if (!pbc::ProtobufEqualityComparers.BitwiseDoubleEqualityComparer.Equals(WingSigma, other.WingSigma)) return false;
+      if (GapWindowDays != other.GapWindowDays) return false;
+      if (StressTestMethod != other.StressTestMethod) return false;
       return Equals(_unknownFields, other._unknownFields);
     }
 
@@ -222,6 +302,10 @@ namespace QuantConnect.Algorithm.CSharp.Core.IO {
       hash ^= marketDataSnaps_.GetHashCode();
       hash ^= params_.GetHashCode();
       if (AlgoMode != global::QuantConnect.Algorithm.CSharp.Core.IO.AlgoModePb.Backtest) hash ^= AlgoMode.GetHashCode();
+      if (CornerSigma != 0D) hash ^= pbc::ProtobufEqualityComparers.BitwiseDoubleEqualityComparer.GetHashCode(CornerSigma);
+      if (WingSigma != 0D) hash ^= pbc::ProtobufEqualityComparers.BitwiseDoubleEqualityComparer.GetHashCode(WingSigma);
+      if (GapWindowDays != 0) hash ^= GapWindowDays.GetHashCode();
+      if (StressTestMethod != global::QuantConnect.Algorithm.CSharp.Core.IO.StressTestMethodPb.Earnings) hash ^= StressTestMethod.GetHashCode();
       if (_unknownFields != null) {
         hash ^= _unknownFields.GetHashCode();
       }
@@ -255,6 +339,22 @@ namespace QuantConnect.Algorithm.CSharp.Core.IO {
         output.WriteRawTag(48);
         output.WriteEnum((int) AlgoMode);
       }
+      if (CornerSigma != 0D) {
+        output.WriteRawTag(57);
+        output.WriteDouble(CornerSigma);
+      }
+      if (WingSigma != 0D) {
+        output.WriteRawTag(65);
+        output.WriteDouble(WingSigma);
+      }
+      if (GapWindowDays != 0) {
+        output.WriteRawTag(72);
+        output.WriteInt32(GapWindowDays);
+      }
+      if (StressTestMethod != global::QuantConnect.Algorithm.CSharp.Core.IO.StressTestMethodPb.Earnings) {
+        output.WriteRawTag(80);
+        output.WriteEnum((int) StressTestMethod);
+      }
       if (_unknownFields != null) {
         _unknownFields.WriteTo(output);
       }
@@ -280,6 +380,22 @@ namespace QuantConnect.Algorithm.CSharp.Core.IO {
         output.WriteRawTag(48);
         output.WriteEnum((int) AlgoMode);
       }
+      if (CornerSigma != 0D) {
+        output.WriteRawTag(57);
+        output.WriteDouble(CornerSigma);
+      }
+      if (WingSigma != 0D) {
+        output.WriteRawTag(65);
+        output.WriteDouble(WingSigma);
+      }
+      if (GapWindowDays != 0) {
+        output.WriteRawTag(72);
+        output.WriteInt32(GapWindowDays);
+      }
+      if (StressTestMethod != global::QuantConnect.Algorithm.CSharp.Core.IO.StressTestMethodPb.Earnings) {
+        output.WriteRawTag(80);
+        output.WriteEnum((int) StressTestMethod);
+      }
       if (_unknownFields != null) {
         _unknownFields.WriteTo(ref output);
       }
@@ -301,6 +417,18 @@ namespace QuantConnect.Algorithm.CSharp.Core.IO {
       size += params_.CalculateSize(_repeated_params_codec);
       if (AlgoMode != global::QuantConnect.Algorithm.CSharp.Core.IO.AlgoModePb.Backtest) {
         size += 1 + pb::CodedOutputStream.ComputeEnumSize((int) AlgoMode);
+      }
+      if (CornerSigma != 0D) {
+        size += 1 + 8;
+      }
+      if (WingSigma != 0D) {
+        size += 1 + 8;
+      }
+      if (GapWindowDays != 0) {
+        size += 1 + pb::CodedOutputStream.ComputeInt32Size(GapWindowDays);
+      }
+      if (StressTestMethod != global::QuantConnect.Algorithm.CSharp.Core.IO.StressTestMethodPb.Earnings) {
+        size += 1 + pb::CodedOutputStream.ComputeEnumSize((int) StressTestMethod);
       }
       if (_unknownFields != null) {
         size += _unknownFields.CalculateSize();
@@ -325,6 +453,18 @@ namespace QuantConnect.Algorithm.CSharp.Core.IO {
       params_.Add(other.params_);
       if (other.AlgoMode != global::QuantConnect.Algorithm.CSharp.Core.IO.AlgoModePb.Backtest) {
         AlgoMode = other.AlgoMode;
+      }
+      if (other.CornerSigma != 0D) {
+        CornerSigma = other.CornerSigma;
+      }
+      if (other.WingSigma != 0D) {
+        WingSigma = other.WingSigma;
+      }
+      if (other.GapWindowDays != 0) {
+        GapWindowDays = other.GapWindowDays;
+      }
+      if (other.StressTestMethod != global::QuantConnect.Algorithm.CSharp.Core.IO.StressTestMethodPb.Earnings) {
+        StressTestMethod = other.StressTestMethod;
       }
       _unknownFields = pb::UnknownFieldSet.MergeFrom(_unknownFields, other._unknownFields);
     }
@@ -365,6 +505,22 @@ namespace QuantConnect.Algorithm.CSharp.Core.IO {
             AlgoMode = (global::QuantConnect.Algorithm.CSharp.Core.IO.AlgoModePb) input.ReadEnum();
             break;
           }
+          case 57: {
+            CornerSigma = input.ReadDouble();
+            break;
+          }
+          case 65: {
+            WingSigma = input.ReadDouble();
+            break;
+          }
+          case 72: {
+            GapWindowDays = input.ReadInt32();
+            break;
+          }
+          case 80: {
+            StressTestMethod = (global::QuantConnect.Algorithm.CSharp.Core.IO.StressTestMethodPb) input.ReadEnum();
+            break;
+          }
         }
       }
     #endif
@@ -402,6 +558,22 @@ namespace QuantConnect.Algorithm.CSharp.Core.IO {
           }
           case 48: {
             AlgoMode = (global::QuantConnect.Algorithm.CSharp.Core.IO.AlgoModePb) input.ReadEnum();
+            break;
+          }
+          case 57: {
+            CornerSigma = input.ReadDouble();
+            break;
+          }
+          case 65: {
+            WingSigma = input.ReadDouble();
+            break;
+          }
+          case 72: {
+            GapWindowDays = input.ReadInt32();
+            break;
+          }
+          case 80: {
+            StressTestMethod = (global::QuantConnect.Algorithm.CSharp.Core.IO.StressTestMethodPb) input.ReadEnum();
             break;
           }
         }

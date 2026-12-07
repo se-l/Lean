@@ -1,53 +1,62 @@
 /*
- * PricerEnvProvider — resolves the price-of-cash bundle (`env`) the pricer plane requires
- * with every request, replicating PricerZMQ.enrich_request (PricerZMQ.jl:203-227) exactly:
+ * PricerEnvProvider — resolves the price-of-cash bundle (rates + dividends) for the
+ * in-process Rust pricing pool, replicating the old pricer enrichment:
  *
  *   rates:   get_last_zero_curve(calc_date, ticker, -14) — the calibrated per-ticker curve
  *            ({DataFolder}/alternative/interest-rate/usa/daily/{TICKER}-{yyyymmdd}.csv,
  *            Version >= 2) within the 14-day walk-back, else the generic treasury curve
  *            (bill rates ∪ bootstrapped par yields), walking back up to 180 days.
- *            Reuses MoneynessForward's loader — the same bytes the ZMQ pricer path already
- *            reconciles against, so a divergent curve would have failed the mny-fwd probe.
+ *            Reuses MoneynessForward's loader — the same curve the mny-fwd reconciliation
+ *            already validates.
  *   divs:    {DataFolder}/equity/usa/dividends/{TICKER}.csv through today plus the forward-
  *            fill forecast (DividendManager.jl get_dividends + forecast_dividends), with
  *            tᵢ = ((ex_date − calc_date).days + 1) / 365  (DividendManager.jl:762).
  *
- * Caching contract (the byte-identical rule): the bundle for one (ticker, calc date) is
- * resolved ONCE and serialized ONCE into a JSON object fragment; every request message for
- * that (ticker, date) embeds the SAME bytes. The Julia side content-hashes the arrays —
- * any re-resolution with different formatting would split one env into two hash clouds.
- * The fragment is refreshed after one day so a recalibrated curve starts a new hash on a
- * new calc date, which is exactly the intended behavior (the hash encodes ticker + date).
+ * The bundle is resolved and cached once per (ticker, calc date); the Rust C ABI receives
+ * the float32 arrays directly.
  */
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
-using System.Globalization;
 using System.Linq;
-using System.Text;
 
 namespace QuantConnect.Algorithm.CSharp.Core
 {
     public static class PricerEnvProvider
     {
-        private static readonly ConcurrentDictionary<(string ticker, DateTime date), byte[]> Fragments = new();
+        private static readonly ConcurrentDictionary<(string ticker, DateTime date), EnvData> Envs = new();
 
-        /// <summary>JSON object fragment for "env": {…} — rt/rc (rates), dt/da (divs), Float32.</summary>
-        public static byte[] EnvFragment(string ticker, DateTime calcDate)
+        /// <summary>Resolved curve + dividend arrays for the Rust pricing pool.</summary>
+        public sealed class EnvData
         {
-            var key = (ticker.ToUpperInvariant(), calcDate);
-            return Fragments.GetOrAdd(key, _ => BuildFragment(ticker, calcDate));
+            public readonly float[] Times;
+            public readonly float[] Rates;
+            public readonly float[] Amounts;
+            public readonly float[] DivTimes;
+
+            public EnvData(float[] times, float[] rates, float[] amounts, float[] divTimes)
+            {
+                Times = times;
+                Rates = rates;
+                Amounts = amounts;
+                DivTimes = divTimes;
+            }
         }
 
-        private static byte[] BuildFragment(string ticker, DateTime calcDate)
+        /// <summary>Resolved curve + dividend arrays, cached per (ticker, calc date).</summary>
+        public static EnvData GetEnv(string ticker, DateTime calcDate)
+        {
+            var key = (ticker.ToUpperInvariant(), calcDate);
+            return Envs.GetOrAdd(key, k => BuildEnv(k.Item1, k.Item2));
+        }
+
+        private static EnvData BuildEnv(string ticker, DateTime calcDate)
         {
             var upper = ticker.ToUpperInvariant();
 
-            // Rates: the MoneynessForward loader IS the reconciled replica of the curve path —
-            // the same bytes the ZMQ pricer path already reconciles against, so a divergent
-            // curve would have failed the mny-fwd probe. Dividends are rebuilt below through
-            // the same forecast logic DividendManager.jl applies (the pricer's schedule, not
-            // the CSV-only list).
+            // Rates: the MoneynessForward loader is the reconciled replica of the old
+            // pricer's curve path, so a divergent curve would already have failed the
+            // mny-fwd probe.
             var (times, rates) = MoneynessForward.CurveForEnv(upper, calcDate);
 
             // Dividends: replicate get_dividend_amount_times(ticker, calc_date)
@@ -63,30 +72,7 @@ namespace QuantConnect.Algorithm.CSharp.Core
                 divTimes.Add(tDiv);
             }
 
-            var sb = new StringBuilder(256);
-            sb.Append("{\"rt\":[");
-            AppendFloats(sb, times);
-            sb.Append("],\"rc\":[");
-            AppendFloats(sb, rates);
-            sb.Append("],\"da\":[");
-            AppendFloats(sb, amounts);
-            sb.Append("],\"dt\":[");
-            AppendFloats(sb, divTimes);
-            sb.Append("]}");
-            return Encoding.UTF8.GetBytes(sb.ToString());
-        }
-
-        private static void AppendFloats(StringBuilder sb, IEnumerable<float> values)
-        {
-            var first = true;
-            foreach (var v in values)
-            {
-                if (!first) sb.Append(',');
-                first = false;
-                // "R" round-trips the float32 exactly and is locale-invariant; the Julia side
-                // parses to Float32, so byte-identical senders produce identical arrays.
-                sb.Append(v.ToString("R", CultureInfo.InvariantCulture));
-            }
+            return new EnvData(times, rates, amounts.ToArray(), divTimes.ToArray());
         }
     }
 }

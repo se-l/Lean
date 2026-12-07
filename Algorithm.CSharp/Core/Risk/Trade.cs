@@ -296,8 +296,15 @@ namespace QuantConnect.Algorithm.CSharp.Core.Risk
         private void Snap()
         {
             HistoricalVolatility = (double)SecurityUnderlying.VolatilityModel.Volatility;
-            IVBid0 = SecurityType == SecurityType.Option && Bid0 > 0 && Mid0Underlying > 0 ? OptionContractWrap.E(_algo, (Option)Security, Ts0.Date).IV(Bid0, Mid0Underlying, 0.001) : 0;
-            IVAsk0 = SecurityType == SecurityType.Option && Ask0 > 0 && Mid0Underlying > 0 ? OptionContractWrap.E(_algo, (Option)Security, Ts0.Date).IV(Ask0, Mid0Underlying, 0.001) : 0;
+            if (SecurityType == SecurityType.Option && Bid0 > 0 && Ask0 > 0 && Mid0Underlying > 0)
+            {
+                // Same resolver as the position snapshots: exact inversion or the vega approximation.
+                (IVBid0, IVAsk0) = _algo.BidAskIV(Symbol);
+            }
+            else
+            {
+                IVBid0 = IVAsk0 = 0;
+            }
             IVPrice0 = SecurityType == SecurityType.Option && PriceFillAvg > 0 && Mid0Underlying > 0 ? OptionContractWrap.E(_algo, (Option)Security, Ts0.Date).IV(PriceFillAvg, Mid0Underlying, 0.001) : 0;
             _ = Greeks;
 

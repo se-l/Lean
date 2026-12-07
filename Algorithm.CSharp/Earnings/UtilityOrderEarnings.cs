@@ -11,7 +11,6 @@ namespace QuantConnect.Algorithm.CSharp.Earnings
 {
     public class UtilityOrderEarnings : UtilityOrderBase
     {
-        private const double UtilNo = -2000;
 
         public UtilityOrderEarnings(Foundations algo, Option option, decimal quantity, decimal? price = null)
         {
@@ -22,11 +21,6 @@ namespace QuantConnect.Algorithm.CSharp.Earnings
             IVPrice = IV(_price);
             Time = _algo.Time;
             OrderDirection = Num2Direction(Quantity);
-
-            UtilityTelemetry.Emit(this, _algo.Cfg.OtelUtilityMetrics);
-
-            // Calling Utility to snap the risk => cached for future use.
-            _ = Utility;
         }
 
         public override double Utility
@@ -70,7 +64,7 @@ namespace QuantConnect.Algorithm.CSharp.Earnings
 
         protected double? _utilityTargetHoldings;
 
-        public virtual double UtilityTargetHoldings
+        public override double UtilityTargetHoldings
         {
             get => _utilityTargetHoldings ??= GetUtilityTargetHoldings();
         }
@@ -99,7 +93,9 @@ namespace QuantConnect.Algorithm.CSharp.Earnings
             bool isAfterRelease = _algo.IsAfterEarningsRelease(Underlying);
             OptionContractWrap ocw = OptionContractWrap.E(_algo, _option, Time.Date);
             int dte = ocw.DaysToExpiration();
-            double absDelta = Math.Abs(ocw.Delta(_algo.IV(_option)));
+            // Surface IV, not an inversion of the mid price: this is a greek input, and IV(null) used to
+            // cost a full FD root-find per utility construction (118k of them on the AMAT backtest).
+            double absDelta = Math.Abs(ocw.Delta(_algo.MidIVSsviExecution(Symbol)));
 
             // Closing gate, per underlying: below this many days to expiration the post-release exit is
             // suppressed. -1 disables it. It used to be a literal 7 in both branches below.
@@ -132,7 +128,7 @@ namespace QuantConnect.Algorithm.CSharp.Earnings
             else if (isAfterRelease
                      && OrderDirection == OrderDirection.Sell
                      && _algo.Time.TimeOfDay > earningsUtilityTargetHoldingsAfterReleaseStartTimeSell
-                     && (minDteClose < 0 || dte >= minDteClose || absDelta < 0.95) // Dont sell deep ITM options, too much trouble adjusting the hedge. Just let it exercise.
+                     && (minDteClose <= 0 || dte >= minDteClose || absDelta < 0.95) // Dont sell deep ITM options, too much trouble adjusting the hedge. Just let it exercise.
                     )
             {
                 utility = 200;
@@ -141,7 +137,7 @@ namespace QuantConnect.Algorithm.CSharp.Earnings
             else if (isAfterRelease
                      && OrderDirection == OrderDirection.Buy
                      && _algo.Time.TimeOfDay > earningsUtilityTargetHoldingsAfterReleaseStartTimeBuy
-                     && (minDteClose < 0 || dte >= minDteClose)
+                     && (minDteClose <= 0 || dte >= minDteClose)
                     )
             {
                 utility = 200;

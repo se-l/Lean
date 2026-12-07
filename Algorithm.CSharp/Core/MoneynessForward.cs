@@ -72,7 +72,33 @@ namespace QuantConnect.Algorithm.CSharp.Core
             public float Amount;
         }
 
-        /// <summary>Per (ticker, calc date): whether the local replica is trusted, for the fail-open flip.</summary>
+        /// <summary>
+        /// Per (ticker, calc date) policy: 0 = not decided, 1 = local replica verified against the RPC,
+        /// 2 = mismatch, day committed to a single path. A mismatch used to store <c>false</c>, which the
+        /// probe condition read as "not trusted yet" — so a mismatching day re-ran the RPC on EVERY quote
+        /// and logged an ERROR each time (AMAT backtest 2026-11-19: thousands of lines, one round trip
+        /// per contract per quote). The decision is now made once per day, like the trusted case.
+        /// </summary>
+        private static readonly ConcurrentDictionary<(string ticker, DateTime date), byte> DayPolicy = new();
+
+        /// <summary>One report per (ticker, date) for a mismatch — not one per call.</summary>
+        private static readonly ConcurrentDictionary<(string ticker, DateTime date), byte> MismatchReported = new();
+
+        /// <summary>
+        /// Compare the local replica against the RPC on first use per (ticker, day). The replica exists
+        /// so the moneyness costs no round trip; the probe is a one-off validation of that replica.
+        /// Off in backtests, where the replica IS the historical surfaces' definition.
+        /// </summary>
+        public static bool Reconcile = true;
+
+        /// <summary>
+        /// Which side a mismatching day commits to. false (default) keeps the LOCAL replica — the two
+        /// differ in the 4th decimal (dividend timing), which is immaterial for a surface coordinate and
+        /// vastly cheaper than one RPC per contract per quote. true keeps the RPC for exactness.
+        /// </summary>
+        public static bool UseRpcOnMismatch = false;
+
+        /// <summary>Per (ticker, calc date): whether the local replica is trusted (kept for callers).</summary>
         private static readonly ConcurrentDictionary<(string ticker, DateTime date), bool> Trusted = new();
 
         /// <summary>Days a curve (or the dividend set) is reused before re-reading the CSVs.</summary>
@@ -110,9 +136,14 @@ namespace QuantConnect.Algorithm.CSharp.Core
             var (times, rates, divs) = Enrichment(ticker, calcDate);
             var local = (double)MnyFwdCore((float)s, (float)k, (float)t, times, rates, divs, calcDate);
 
-            if (rpcProbe == null || Trusted.TryGetValue(key, out var trusted) && trusted)
+            // No probe, reconciliation off, or the day already decided -> answer locally, no RPC.
+            if (rpcProbe == null || !Reconcile)
             {
                 return local;
+            }
+            if (DayPolicy.TryGetValue(key, out byte decided))
+            {
+                return decided == 2 && UseRpcOnMismatch ? rpcProbe() : local;
             }
 
             // First use for this (ticker, date): reconcile once, then commit the day.
@@ -122,13 +153,18 @@ namespace QuantConnect.Algorithm.CSharp.Core
                      || (!double.IsNaN(local) && !double.IsNaN(remote)
                          && Math.Abs(local - remote) <= tolerance * Math.Max(1.0, Math.Abs(remote)));
             Trusted[key] = ok;
+            DayPolicy[key] = ok ? (byte)1 : (byte)2;
+
             if (!ok)
             {
-                Log.Error($"MoneynessForward: RECONCILIATION FAILED {ticker} {calcDate:yyyy-MM-dd}: " +
-                          $"local={local:0.00000000} rpc={remote:0.00000000} — this day uses RPC only.");
-                // Fail open: report the RPC value for THIS call; Trusted=false keeps future
-                // calls on the RPC until the next calc date re-probes.
-                return remote;
+                double rel = Math.Abs(local - remote) / Math.Max(1e-12, Math.Abs(remote));
+                if (MismatchReported.TryAdd(key, 0))
+                {
+                    Log.Error($"MoneynessForward: RECONCILIATION FAILED {ticker} {calcDate:yyyy-MM-dd}: " +
+                              $"local={local:0.00000000} rpc={remote:0.00000000} rel={rel:P3} — this day commits to " +
+                              $"{(UseRpcOnMismatch ? "RPC (one round trip per quote)" : "the LOCAL replica")}; logged once per day.");
+                }
+                return UseRpcOnMismatch ? remote : local;
             }
             Log.Trace($"MoneynessForward: reconciled {ticker} {calcDate:yyyy-MM-dd}: local={local:0.00000000} rpc={remote:0.00000000} (ok)");
             return local;

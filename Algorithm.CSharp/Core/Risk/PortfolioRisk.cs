@@ -49,8 +49,8 @@ namespace QuantConnect.Algorithm.CSharp.Core.Risk
             return metric switch
             {
                 Metric.DeltaTotal => positions.Sum(p => p.DeltaTotal(volatility)),
-                Metric.DeltaImpliedTotal => positions.Sum(p => p.DeltaImpliedTotal(_algo.MidIV(p.Symbol))),
-                Metric.DeltaImpliedSSVITotal => positions.Sum(p => p.DeltaImpliedTotal(_algo.MidIVSsvi(symbol))),
+                Metric.DeltaImpliedTotal => positions.Sum(p => p.DeltaImpliedTotal(_algo.MidIVSsviRisk(p.Symbol))),
+                Metric.DeltaImpliedSSVITotal => positions.Sum(p => p.DeltaImpliedTotal(_algo.MidIVSsviRisk(symbol))),
                 // MvDelta is exactly what the hedge targets and what DeltaMVSplit reports: the surface
                 // sticky delta plus the skew term (vega * dSigma/dS), under the configured switch/scale.
                 // It used to mix the quote/HV DeltaTotal with the skew, which made HedgeMetric() and the
@@ -114,7 +114,7 @@ namespace QuantConnect.Algorithm.CSharp.Core.Risk
             {
                 return sticky;
             }
-            return sticky + _algo.Cfg.DeltaHedgeSkewScale * book.Sum(p => p.DeltaIVdSTotal());
+            return sticky + book.Sum(p => p.DeltaIVdSTotal());
         }
 
         public decimal RiskByUnderlying(Symbol symbol, Metric metric, double? volatility = null, Func<IEnumerable<Position>, IEnumerable<Position>>? filter = null, double? dX = null, bool skipCache = false)
@@ -201,8 +201,13 @@ namespace QuantConnect.Algorithm.CSharp.Core.Risk
                 { "Gamma100BpUSDTotal", underlyings.Sum(x =>  RiskByUnderlying(x, Metric.Gamma100BpUSDTotal)) },
                 { "Gamma500BpUSDTotal", underlyings.Sum(x => RiskByUnderlying(x, Metric.Gamma500BpUSDTotal)) },
                 { "ThetaTotal", underlyings.Sum(x => RiskByUnderlying(x, Metric.ThetaTotal)) },
-                { "Vega%Total", underlyings.Sum(x => RiskByUnderlying(x, Metric.VegaTotal)) / 100 },
-                { "Vanna100BpUSDTotal", underlyings.Sum(x => RiskByUnderlying(x, Metric.Vanna100BpUSDTotal)) },
+                // VegaTotal is per vol POINT; 1 bp of vol is 1/100 of a point.
+                { "VegaPerPointTotal", underlyings.Sum(x => RiskByUnderlying(x, Metric.VegaTotal)) },
+                { "Vega100BPTotal", underlyings.Sum(x => RiskByUnderlying(x, Metric.VegaTotal)) / 100 },
+                // Vanna is not used by any decision path (the utility term is dead), and it is not in
+                // PricerGreekMask, so asking for it here cost one single-greek pricer call per position
+                // per log. Removed from the line rather than paid for.
+                //{ "Vanna100BpUSDTotal", underlyings.Sum(x => RiskByUnderlying(x, Metric.Vanna100BpUSDTotal)) },
                 { "PosWeightedIV", underlyings.Sum(x => RiskByUnderlying(x, Metric.PosWeightedIV)) },
                 { "DeltaIVdS100BpUSDTotal", underlyings.Sum(x => RiskByUnderlying(x, Metric.DeltaIVdS100BpUSDTotal)) },
                 { "MarginUsedQC", _algo.Portfolio.TotalMarginUsed },
@@ -256,9 +261,10 @@ namespace QuantConnect.Algorithm.CSharp.Core.Risk
 
             decimal gammaTotal = RiskByUnderlying(underlying, Metric.GammaTotal);
 
-            decimal totalDeltaHedgeThresholdIntercept = _algo.Cfg.TotalDeltaHedgeThresholdIntercept.TryGetValue(underlying.Value, out totalDeltaHedgeThresholdIntercept) ? totalDeltaHedgeThresholdIntercept : _algo.Cfg.TotalDeltaHedgeThresholdIntercept[CfgDefault];
-            decimal totalDeltaHedgeThresholdGammaFactor = _algo.Cfg.TotalDeltaHedgeThresholdGammaFactor.TryGetValue(underlying.Value, out totalDeltaHedgeThresholdGammaFactor) ? totalDeltaHedgeThresholdGammaFactor : _algo.Cfg.TotalDeltaHedgeThresholdGammaFactor[CfgDefault];
-            decimal totalDeltaHedgeThreshold = totalDeltaHedgeThresholdIntercept + Math.Abs(totalDeltaHedgeThresholdGammaFactor * gammaTotal);
+            // Band width: `intercept` (20 + |Gamma|) by default, or the gamma-driven width when the
+            // underlying is switched to HedgeBandMode=gamma. One function decides it for the band, the
+            // hedge size and the hysteresis target, so the three cannot drift apart.
+            decimal totalDeltaHedgeThreshold = _algo.GammaBandThreshold(underlying);
 
             if (Math.Abs(riskDeltaTotal) > totalDeltaHedgeThreshold)
             {

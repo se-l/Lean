@@ -1,0 +1,27 @@
+syntax = "proto3";
+
+import "Common.proto";
+
+package QuantConnect.Algorithm.CSharp.Core.IO;
+
+option csharp_namespace = "QuantConnect.Algorithm.CSharp.Core.IO";
+
+message RequestMVScalePb {
+
+    string ts = 1;
+    string underlying = 2;
+    string horizon = 3;        // "intraday" | "overnight"
+    string as_of = 4;          // yyyy-mm-dd, optional; empty = the newest stored session
+    string surface_id = 5;     // empty = every stored surface for the underlying
+}
+
+message ResponseMVScalePb {
+  string ts = 1;
+  string underlying = 2;
+  string horizon = 3;
+  map<string, double> lambda_by_tenor = 4;   // tenor (DTE, as a string) -> lambda
+  map<string, double> scale_by_tenor = 5;    // tenor (DTE, as a string) -> 1 - lambda
+  string surface_id = 6;
+  string as_of = 7;
+  string error = 8;
+}

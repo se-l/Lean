@@ -31,21 +31,18 @@ namespace QuantConnect.Algorithm.CSharp.Core.Risk
         public double UtilityPV { get; }
         public double UtilityProfitSpread { get; }
         public double UtilityManualOrderInstructions { get; }
-        //public double UtilityVegaIV2Ewma { get => _utilityVegaIV2Ewma ??= GetUtilityVegaIV2Ewma(); }
-        public double UtlityVegaMispricedIVUntilExpiry { get; }
         // public double IntradayVolatilityRisk { get; }
         public double UtilityInventory { get; }
         public double UtilityExpiringNetDelta { get; }
         public double UtilityRiskExpiry { get; }
         public double UtilityTheta { get; }
+        /// <summary>Target-holdings term. UtilNo (-2000) means "do not trade this contract" and is a
+        /// veto, not a summand: Evaluate() rejects the candidate regardless of the other terms.</summary>
+        public double UtilityTargetHoldings { get; }
         public double UtilityCapitalCostPerDay { get; }
         public double UtilityEquityPosition { get; }
         public double UtilityTransactionCosts { get; }
-        public double UtilityDontSellBodyBuyWings { get; }
         public double UtilityGamma { get; }
-        public double UtilityVannaRisk { get; }
-        public double UtilityDontLongLowDelta { get; }
-        public double UtilityMargin { get; }
         public abstract string ToString();
     }
 }

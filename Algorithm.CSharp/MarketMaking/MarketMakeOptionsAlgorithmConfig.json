@@ -93,9 +93,6 @@
   "TargetMaxEquityPositionUSD": {
     "_": 4000
   },
-  "TargetMarginAsFractionOfNLV": {
-    "_": 0.5
-  },
   "SignalQuantityFraction": {
     "_": 2
   },

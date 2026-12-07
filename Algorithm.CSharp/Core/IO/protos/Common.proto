@@ -17,6 +17,7 @@ enum ChannelPb {
     REQUEST_PF_RISK_SCENARIOS = 10;
     REQUEST_CACHE_IVS = 11;
     REQUEST_LEAN_PRICE2IV = 12;
+    REQUEST_MV_SCALE = 13;
 }
 
 enum ActionPb {
@@ -26,27 +27,27 @@ enum ActionPb {
 
 message MessagePb {
 
-  ChannelPb channel = 1;
-  string id = 2;
-  ActionPb action = 3;
-  bytes payload = 4;
+    ChannelPb channel = 1;
+    string id = 2;
+    ActionPb action = 3;
+    bytes payload = 4;
 }
 
 message HoldingPb {
 
-  string symbol = 1;
-  float quantity = 2;
-  SecurityTypePb security_type = 3;
+    string symbol = 1;
+    float quantity = 2;
+    SecurityTypePb security_type = 3;
 }
 
 message OptionQuotePb {
 
-  float bid = 1;
-  float ask = 2;
+    float bid = 1;
+    float ask = 2;
 }
 
 message TradePb {
-   
+
     string ts = 1;
     string symbol = 2;
     SecurityTypePb security_type = 3;
@@ -55,14 +56,14 @@ message TradePb {
 }
 
 message QuotePb {
-   
+
     string ts = 1;
     string symbol = 2;
     SecurityTypePb security_type = 3;
     float bid = 4;
     float ask = 5;
     float price_underlying = 6;
-    
+
 }
 
 message QuotesPb {
@@ -103,15 +104,15 @@ enum SecurityTypePb {
 
 message MarketDataSnapByUnderlyingPb {
 
-  string ts = 1;
-  string underlying = 2;
-  float underlying_price = 3;
-  map<string, OptionQuotePb> option_quotes = 4;
+    string ts = 1;
+    string underlying = 2;
+    float underlying_price = 3;
+    map<string, OptionQuotePb> option_quotes = 4;
 }
 
 message VectorDoublePb
 {
-    repeated double values = 1;    
+    repeated double values = 1;
 }
 
 enum AlgoModePb {

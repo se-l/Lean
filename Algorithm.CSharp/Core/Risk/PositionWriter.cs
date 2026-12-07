@@ -1,3 +1,4 @@
+using NodaTime;
 ﻿using System;
 using System.Collections.Generic;
 using QuantConnect.Logging;
@@ -101,11 +102,11 @@ namespace QuantConnect.Algorithm.CSharp.Core.Risk
                     pos.ThetaTotal(),
                     pos.PnL,
                     pos.IsITM1,
-                    pos.IsExercised));
+                    pos.IsExercised), _algo.TimeZone);
             }
         }
 
-        private static void Emit(PositionRecord r)
+        private static void Emit(PositionRecord r, DateTimeZone tz)
         {
             var attributes = new[]
             {
@@ -119,23 +120,23 @@ namespace QuantConnect.Algorithm.CSharp.Core.Risk
                 new KeyValuePair<string, object>("is_exercised", r.IsExercised),
             };
 
-            OpenTelemetryLogHandler.Metric(Prefix + "quantity", (double)r.Quantity, attributes);
-            OpenTelemetryLogHandler.Metric(Prefix + "mid", (double)r.Mid1, attributes);
-            OpenTelemetryLogHandler.Metric(Prefix + "bid", (double)r.Bid1, attributes);
-            OpenTelemetryLogHandler.Metric(Prefix + "ask", (double)r.Ask1, attributes);
-            OpenTelemetryLogHandler.Metric(Prefix + "spread", (double)r.Spread1, attributes);
-            OpenTelemetryLogHandler.Metric(Prefix + "iv_bid", r.IVBid1, attributes);
-            OpenTelemetryLogHandler.Metric(Prefix + "iv_ask", r.IVAsk1, attributes);
-            OpenTelemetryLogHandler.Metric(Prefix + "iv_mid", r.IVMid1, attributes);
-            OpenTelemetryLogHandler.Metric(Prefix + "delta_total", (double)r.DeltaTotal, attributes);
-            OpenTelemetryLogHandler.Metric(Prefix + "gamma_total", (double)r.GammaTotal, attributes);
-            OpenTelemetryLogHandler.Metric(Prefix + "vega_total", (double)r.VegaTotal, attributes);
-            OpenTelemetryLogHandler.Metric(Prefix + "theta_total", (double)r.ThetaTotal, attributes);
-            OpenTelemetryLogHandler.Metric(Prefix + "value_mid", (double)r.ValueMid, attributes);
-            OpenTelemetryLogHandler.Metric(Prefix + "value_worst", (double)r.ValueWorst, attributes);
-            OpenTelemetryLogHandler.Metric(Prefix + "unrealized_pnl", (double)r.UnrealizedProfit, attributes);
-            OpenTelemetryLogHandler.Metric(Prefix + "pnl", (double)r.PnL, attributes);
-            OpenTelemetryLogHandler.Metric(Prefix + "mid_underlying", (double)r.Mid1Underlying, attributes);
+            OpenTelemetryLogHandler.Metric(Prefix + "quantity", (double)r.Quantity, attributes, r.Ts1.ConvertToUtc(tz));
+            OpenTelemetryLogHandler.Metric(Prefix + "mid", (double)r.Mid1, attributes, r.Ts1.ConvertToUtc(tz));
+            OpenTelemetryLogHandler.Metric(Prefix + "bid", (double)r.Bid1, attributes, r.Ts1.ConvertToUtc(tz));
+            OpenTelemetryLogHandler.Metric(Prefix + "ask", (double)r.Ask1, attributes, r.Ts1.ConvertToUtc(tz));
+            OpenTelemetryLogHandler.Metric(Prefix + "spread", (double)r.Spread1, attributes, r.Ts1.ConvertToUtc(tz));
+            OpenTelemetryLogHandler.Metric(Prefix + "iv_bid", r.IVBid1, attributes, r.Ts1.ConvertToUtc(tz));
+            OpenTelemetryLogHandler.Metric(Prefix + "iv_ask", r.IVAsk1, attributes, r.Ts1.ConvertToUtc(tz));
+            OpenTelemetryLogHandler.Metric(Prefix + "iv_mid", r.IVMid1, attributes, r.Ts1.ConvertToUtc(tz));
+            OpenTelemetryLogHandler.Metric(Prefix + "delta_total", (double)r.DeltaTotal, attributes, r.Ts1.ConvertToUtc(tz));
+            OpenTelemetryLogHandler.Metric(Prefix + "gamma_total", (double)r.GammaTotal, attributes, r.Ts1.ConvertToUtc(tz));
+            OpenTelemetryLogHandler.Metric(Prefix + "vega_total", (double)r.VegaTotal, attributes, r.Ts1.ConvertToUtc(tz));
+            OpenTelemetryLogHandler.Metric(Prefix + "theta_total", (double)r.ThetaTotal, attributes, r.Ts1.ConvertToUtc(tz));
+            OpenTelemetryLogHandler.Metric(Prefix + "value_mid", (double)r.ValueMid, attributes, r.Ts1.ConvertToUtc(tz));
+            OpenTelemetryLogHandler.Metric(Prefix + "value_worst", (double)r.ValueWorst, attributes, r.Ts1.ConvertToUtc(tz));
+            OpenTelemetryLogHandler.Metric(Prefix + "unrealized_pnl", (double)r.UnrealizedProfit, attributes, r.Ts1.ConvertToUtc(tz));
+            OpenTelemetryLogHandler.Metric(Prefix + "pnl", (double)r.PnL, attributes, r.Ts1.ConvertToUtc(tz));
+            OpenTelemetryLogHandler.Metric(Prefix + "mid_underlying", (double)r.Mid1Underlying, attributes, r.Ts1.ConvertToUtc(tz));
         }
 
         public void Dispose()

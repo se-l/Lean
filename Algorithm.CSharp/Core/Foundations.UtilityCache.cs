@@ -34,6 +34,7 @@ namespace QuantConnect.Algorithm.CSharp.Core
         /// </summary>
         public IUtilityOrder CreateUtility(Option option, decimal quantity, decimal? price = null)
         {
+            PerfUtilities++;
             if (!Cfg.UtilityCacheEnabled || option == null || quantity == 0)
             {
                 return UtilityOrderFactory.Create(this, option, quantity, price);
@@ -102,6 +103,8 @@ namespace QuantConnect.Algorithm.CSharp.Core
                 hash = hash * 31 + (long)kvp.Value;
             }
             hash = hash * 31 + MarginalUtility.Count;
+            // The profile selects the utility CLASS, so it is part of what is being cached.
+            hash = hash * 31 + (UseThetaProfile(underlying) ? 1 : 0);
             return hash;
         }
 

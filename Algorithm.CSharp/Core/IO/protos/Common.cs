@@ -65,18 +65,19 @@ namespace QuantConnect.Algorithm.CSharp.Core.IO {
             "cHRpb25RdW90ZXNFbnRyeRppChFPcHRpb25RdW90ZXNFbnRyeRILCgNrZXkY",
             "ASABKAkSQwoFdmFsdWUYAiABKAsyNC5RdWFudENvbm5lY3QuQWxnb3JpdGht",
             "LkNTaGFycC5Db3JlLklPLk9wdGlvblF1b3RlUGI6AjgBIiAKDlZlY3RvckRv",
-            "dWJsZVBiEg4KBnZhbHVlcxgBIAMoASqgAgoJQ2hhbm5lbFBiEgYKAkhCEAAS",
+            "dWJsZVBiEg4KBnZhbHVlcxgBIAMoASq2AgoJQ2hhbm5lbFBiEgYKAkhCEAAS",
             "FAoQVEFSR0VUX1BPUlRGT0xJTxABEggKBEVDSE8QAhINCglURVJNSU5BVEUQ",
             "AxISCg5TVFJFU1NfVEVTVF9EUxAEEh4KGkNNRF9GRVRDSF9UQVJHRVRfUE9S",
             "VEZPTElPEAUSEgoOQ01EX0NBTkNFTF9PSUQQBhIPCgtLQUxNQU5fSU5JVBAH",
             "EhQKEENNRF9DRkdfT1ZFUlJJREUQCBIcChhSRVFVRVNUX1NTVklfQ0FMSUJS",
             "QVRJT04QCRIdChlSRVFVRVNUX1BGX1JJU0tfU0NFTkFSSU9TEAoSFQoRUkVR",
-            "VUVTVF9DQUNIRV9JVlMQCxIZChVSRVFVRVNUX0xFQU5fUFJJQ0UySVYQDCoq",
-            "CghBY3Rpb25QYhINCglTVUJTQ1JJQkUQABIPCgtVTlNVQlNDUklCRRABKiIK",
-            "DU9wdGlvblJpZ2h0UGISCAoEQ0FMTBAAEgcKA1BVVBABKigKDlNlY3VyaXR5",
-            "VHlwZVBiEgoKBkVRVUlUWRAAEgoKBk9QVElPThABKiQKCkFsZ29Nb2RlUGIS",
-            "DAoIQkFDS1RFU1QQABIICgRMSVZFEAFCKKoCJVF1YW50Q29ubmVjdC5BbGdv",
-            "cml0aG0uQ1NoYXJwLkNvcmUuSU9iBnByb3RvMw=="));
+            "VUVTVF9DQUNIRV9JVlMQCxIZChVSRVFVRVNUX0xFQU5fUFJJQ0UySVYQDBIU",
+            "ChBSRVFVRVNUX01WX1NDQUxFEA0qKgoIQWN0aW9uUGISDQoJU1VCU0NSSUJF",
+            "EAASDwoLVU5TVUJTQ1JJQkUQASoiCg1PcHRpb25SaWdodFBiEggKBENBTEwQ",
+            "ABIHCgNQVVQQASooCg5TZWN1cml0eVR5cGVQYhIKCgZFUVVJVFkQABIKCgZP",
+            "UFRJT04QASokCgpBbGdvTW9kZVBiEgwKCEJBQ0tURVNUEAASCAoETElWRRAB",
+            "QiiqAiVRdWFudENvbm5lY3QuQWxnb3JpdGhtLkNTaGFycC5Db3JlLklPYgZw",
+            "cm90bzM="));
       descriptor = pbr::FileDescriptor.FromGeneratedCode(descriptorData,
           new pbr::FileDescriptor[] { },
           new pbr::GeneratedClrTypeInfo(new[] {typeof(global::QuantConnect.Algorithm.CSharp.Core.IO.ChannelPb), typeof(global::QuantConnect.Algorithm.CSharp.Core.IO.ActionPb), typeof(global::QuantConnect.Algorithm.CSharp.Core.IO.OptionRightPb), typeof(global::QuantConnect.Algorithm.CSharp.Core.IO.SecurityTypePb), typeof(global::QuantConnect.Algorithm.CSharp.Core.IO.AlgoModePb), }, null, new pbr::GeneratedClrTypeInfo[] {
@@ -110,6 +111,7 @@ namespace QuantConnect.Algorithm.CSharp.Core.IO {
     [pbr::OriginalName("REQUEST_PF_RISK_SCENARIOS")] RequestPfRiskScenarios = 10,
     [pbr::OriginalName("REQUEST_CACHE_IVS")] RequestCacheIvs = 11,
     [pbr::OriginalName("REQUEST_LEAN_PRICE2IV")] RequestLeanPrice2Iv = 12,
+    [pbr::OriginalName("REQUEST_MV_SCALE")] RequestMvScale = 13,
   }
 
   public enum ActionPb {

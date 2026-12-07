@@ -49,12 +49,9 @@ namespace QuantConnect.Algorithm.CSharp.Earnings
         private readonly Dictionary<(Symbol Symbol, string SurfaceId), DateTime> _lastSurfaceStreamTs = new();
         private readonly object _surfaceStreamGate = new();
         private bool ExecuteScheduledTargetPortfolioFetch = true;
-        // private readonly Dictionary<Symbol, bool> FetchingTargetPortfolio = new();
-        // Local pricer-cache plane agent (spec: Fino.jl/docs/pricer-cache-dotnet-agent-spec.md):
-        // serves IVs from the MQ-fed greek book, falls back to the ZMQ JuliaPricer on miss.
-        public PricerCacheClient PricerCache;
 
         /// <summary>
+        /// Run identity for telemetry. Shape: <utc trigger stamp>-<container>-<underlyings>-<start>-<hex>./// <summary>
         /// Telemetry run id: `yyyyMMdd-HHmmss` (UTC trigger time) - underlyings - start date - 6 hex.
         /// The stamp leads so a descending sort puts the most recent run on top; the hash keeps two
         /// runs started in the same second distinct.
@@ -68,7 +65,12 @@ namespace QuantConnect.Algorithm.CSharp.Earnings
             DateTime configuredStart = Cfg.StartDate;
             string start = configuredStart.Year < 1990 ? "live" : configuredStart.ToString("yyyyMMdd", CultureInfo.InvariantCulture);
             string salt = Guid.NewGuid().ToString("N").Substring(0, 6);
-            return $"{stamp}-{underlyings}-{start}-{salt}";
+            // Carry the container tag (CONTAINER_NAME=bt.AMAT.NoHoldings) inside the id: it is how a
+            // run is recognised in the snap table and the dashboards, and it has to survive into the
+            // OTLP resource attribute. The stamp stays first so newest-first sorting still works.
+            string tag = Environment.GetEnvironmentVariable("CONTAINER_NAME");
+            string scope = string.IsNullOrWhiteSpace(tag) ? underlyings : $"{tag.Trim()}-{underlyings}";
+            return $"{stamp}-{scope}-{start}-{salt}";
         }
 
         public override bool HasActiveRequests() => rMQClient?.HasActiveRequests() ?? false;
@@ -78,9 +80,11 @@ namespace QuantConnect.Algorithm.CSharp.Earnings
         public override bool HasPendingDecisionRequest() => rMQClient?.HasPendingDecisionRequest() ?? false;
         public override void Initialize()
         {
-            Cfg = JsonConvert.DeserializeObject<FoundationsConfig>(File.ReadAllText(FoundationsConfigFileName));
+            string foundationsJson = File.ReadAllText(FoundationsConfigFileName);
+            Cfg = JsonConvert.DeserializeObject<FoundationsConfig>(foundationsJson);
             Cfg.OverrideWithEnvironmentVariables<FoundationsConfig>();
-            CfgAlgo = JsonConvert.DeserializeObject<EarningsAlgorithmConfig>(File.ReadAllText(CfgAlgoName));
+            string algoJson = File.ReadAllText(CfgAlgoName);
+            CfgAlgo = JsonConvert.DeserializeObject<EarningsAlgorithmConfig>(algoJson);
             CfgAlgo.OverrideWithEnvironmentVariables<EarningsAlgorithmConfig>();
             Cfg.OverrideWith(CfgAlgo); // Override with config
             File.Copy($"./{FoundationsConfigFileName}", Path.Combine(Globals.PathAnalytics, FoundationsConfigFileName));
@@ -93,13 +97,10 @@ namespace QuantConnect.Algorithm.CSharp.Earnings
             OpenTelemetryLogHandler.SetRunId(runId, LiveMode ? "live" : "backtest");
             Log($"{Time} EarningsAlgorithm.Initialize: telemetry run id {runId}");
 
-            string pricerUri = CfgAlgo.PricerProtocol.ToLower() == "ipc" 
-                ? $"ipc://{CfgAlgo.PricerHost}.{CfgAlgo.PricerPort}"
-                : $"{CfgAlgo.PricerProtocol}://{CfgAlgo.PricerHost}:{CfgAlgo.PricerPort}";
-            julia = new JuliaPricingClient(pricerUri, CfgAlgo.PricerConcurrency);
-            JuliaPricingClient.Logger = msg => Log(msg);
-            PricerBudget.MetricsSink = OpenTelemetryLogHandler.Metric;
-            Log($"Connecting to JuliaPricer: {pricerUri} ... (in-flight budget={julia.Budget.Capacity}" +
+            pricer = new RustPricingPool(CfgAlgo.PricerConcurrency);
+            RustPricingPool.Logger = msg => Log(msg);
+            PricerBudget.MetricsSink = (name, value, attrs) => OpenTelemetryLogHandler.Metric(name, value, attrs);
+            Log($"Starting in-process RustPricingPool ... (workers={pricer.Budget.Capacity}" +
                 $"{(CfgAlgo.PricerConcurrency > 0 ? " from PricerConcurrency" : " = CPU count")})");
 
             rMQClient = new(this);
@@ -108,26 +109,16 @@ namespace QuantConnect.Algorithm.CSharp.Earnings
 
             // Live config deltas: its own connection (the client above owns the catch-all reply
             // queue). Fails open — a broker hiccup must never block Initialize.
-            ConfigUpdates = new ConfigUpdateChannel(this, ConfigUpdateChannel.ResolveInstanceId());
+            ConfigUpdates = new ConfigUpdateChannel(
+                this,
+                ConfigUpdateChannel.ResolveInstanceId(),
+                CfgAlgo,
+                foundationsJson,
+                algoJson,
+                runId);
             ConfigUpdates.Start(CfgAlgo.MQHost, CfgAlgo.MQPort, CfgAlgo.MQUser, CfgAlgo.MQPass, CfgAlgo.MQVirtualHost);
 
-            if (CfgAlgo.PricerCacheEnabled)
-            {
-                // The pricer-cache plane is mode-agnostic: it runs in backtests too (that is how
-                // it gets tested). The env bundle rides inside every request and the env hash
-                // encodes (ticker, calc date), so historical sim requests train the feeder with
-                // per-date books — no cross-date contamination. Warmup publishes (train) without
-                // serving; serving starts at warmup completion (see OptionContractWrap).
-                // Never let a broker hiccup kill Initialize: Start() fails open into
-                // ZMQ-fallback-only mode on its own.
-                PricerCacheEnabled = false;
-                PricerCache = new PricerCacheClient(this, CfgAlgo.MQHost, CfgAlgo.MQPort,
-                    CfgAlgo.PricerCacheVHost ?? CfgAlgo.MQVirtualHost, CfgAlgo.MQUser, CfgAlgo.MQPass);
-                PricerCache.Start();
-                Log($"PricerCacheClient: starting pricer-cache agent (liveMode={LiveMode}).");
-            }
-
-            UtilityOrderFactory utilityOrderFactory = new (typeof(UtilityOrderEarnings));
+            UtilityOrderFactory utilityOrderFactory = new (typeof(UtilityOrderEarnings), typeof(UtilityOrderTheta));
             InitializeAlgo(utilityOrderFactory);
             SetStartDate(CfgAlgo.StartDate);
             SetEndDate(CfgAlgo.EndDate);
@@ -142,11 +133,14 @@ namespace QuantConnect.Algorithm.CSharp.Earnings
                         symbol)); // Not just at midnight, but on algo start and better keep this, dont overwrite dict.
             }
 
-            Schedule.On("FetchTargetPortfolios", DateRules.EveryDay(symbolSubscribed), TimeRules.AfterMarketOpen(symbolSubscribed, minutesAfterOpen: 4), FetchTargetPortfolios);
+            // Research plane: one ClickHouse snapshot row per 30 min of backtest time. Registered
+            // AFTER InitializeAlgo — Securities[string] only resolves once the security is added.
+            Cfg.Ticker.Where(s => !string.IsNullOrWhiteSpace(s)).DoForEach(s => ScheduleSnaps(Securities[s].Symbol, TimeSpan.FromMinutes(30)));
+            
             Schedule.On("SetTargetHoldingsFromTargetPortfolios", DateRules.EveryDay(symbolSubscribed), TimeRules.AfterMarketOpen(symbolSubscribed, minutesAfterOpen: 4), SetTargetHoldingsFromTargetPortfolios);
             Schedule.On("SetPricingStrategies", DateRules.EveryDay(symbolSubscribed), TimeRules.Every(TimeSpan.FromMinutes(1)), SetPricingStrategies);
             Schedule.On("LogDifferenceTargetHoldingsOrderTickets", DateRules.EveryDay(symbolSubscribed), TimeRules.Every(TimeSpan.FromMinutes(5)), LogDifferenceTargetHoldingsOrderTickets);
-            Schedule.On("FetchTargetPortfolios", DateRules.EveryDay(symbolSubscribed), TimeRules.Every(TimeSpan.FromMinutes(15)), FetchTargetPortfolios); // Only runs if marketRegime is matching. refactor
+            // Schedule.On("FetchTargetPortfolios", DateRules.EveryDay(symbolSubscribed), TimeRules.Every(TimeSpan.FromMinutes(15)), FetchTargetPortfolios); // Only runs if marketRegime is matching. refactor
             Schedule.On("FetchPfRiskScenarios", DateRules.EveryDay(symbolSubscribed), TimeRules.Every(TimeSpan.FromMinutes(15)), FetchPfRiskScenarios); // Only runs if marketRegime is matching. refactor
             ScheduleRegularRequestStressTestDs(startTime: new TimeSpan(0, 15, 50, 0), endTime: new TimeSpan(0, 16, 10, 0));
 
@@ -186,15 +180,25 @@ namespace QuantConnect.Algorithm.CSharp.Earnings
 
                 // Schedules Events only if a earnings release is in preparation
                 var releaseDate = NextReleaseDate(equity.Symbol, StartDate);
-                if (IsPreparingEarningsRelease(equity.Symbol))
+                
+                List<int> mins = Cfg.RequestTargetPortfolioOnMinAfterOpen.TryGetValue(equity.Symbol, out mins) ? mins : Cfg.RequestTargetPortfolioOnMinAfterOpen[CfgDefault];
+                foreach (int m in mins)
                 {
-                    UnderlyingMovedX[(equity.Symbol, 0.005m)].UnderlyingMovedXEvent +=
+                    Schedule.On($"FetchTargetPortfolios {m}", DateRules.EveryDay(symbolSubscribed), TimeRules.AfterMarketOpen(symbolSubscribed, minutesAfterOpen: m), FetchTargetPortfolios);
+                }
+                
+                if (false && IsPreparingEarningsRelease(equity.Symbol) || Cfg.ThetaProfileEnabled)
+                {
+                    decimal rate = Cfg.UnderlyingMovedX2RequestTargetPortfolio.TryGetValue(equity.Symbol, out rate) ? rate : Cfg.UnderlyingMovedX2RequestTargetPortfolio[CfgDefault];
+                    UnderlyingMovedX[(equity.Symbol, rate)].UnderlyingMovedXEvent +=
                         (object sender, Symbol underlying) =>
                         {
-                            Log($"{Time} UnderlyingMovedX: {underlying} 0.5% event fired: FetchTargetPortfolios({underlying})");
-                            RequestTargetPortfolios(underlying);
+                            Log($"{Time} UnderlyingMovedX: {underlying} {rate} event fired: FetchTargetPortfolios({underlying})");
+                            RequestTargetPortfolios(underlying, scheduled: true);
                         };
-
+                }
+                if (IsPreparingEarningsRelease(equity.Symbol))
+                {
                     Schedule.On(DateRules.On(releaseDate), TimeRules.At(new TimeSpan(0, 23, 0, 0)), () =>
                     {
                         Log($"{Time} Clearing MarginalWeightedDNLV, TargetPortfolios and TargetHoldings");
@@ -202,7 +206,6 @@ namespace QuantConnect.Algorithm.CSharp.Earnings
                         ClearTargetPortfolios(equity.Symbol);
                         ClearTargetHoldings(equity.Symbol);
                     });
-                    //Schedule.On(DateRules.EveryDay(symbolSubscribed), TimeRules.Every(TimeSpan.FromMinutes(3)), () => ReloadTargetPortfolioOnUnattainableFillIV(equity.Symbol));
                 }
             }
 
@@ -407,6 +410,11 @@ namespace QuantConnect.Algorithm.CSharp.Earnings
                         CancelOrdersNotAlignedWithTargetPortfolio();
                         RequestTargetPortfolios(underlying); // Before earnings
                         RequestPfRiskScenarios(underlying);
+                        if (!LiveMode)
+                        {
+                            (_snapWriter ??= new SnapWriter(this)).Write(underlying);
+                            (_observationWriter ??= new ObservationWriter(this)).Write(underlying);
+                        }
                     }));
                 }
             }
@@ -476,13 +484,14 @@ namespace QuantConnect.Algorithm.CSharp.Earnings
         private void SetTargetHoldingsFromTargetPortfolios(Symbol underlying)
         {
             // These 2 conditions are weird. Funtion names says set it equal to target, but then it's not done. Rather move these conditions up the stack or rename the function.
-            if (IsAfterEarningsRelease(underlying))
+            bool thetaProfile = UseThetaProfile(underlying);
+            if (IsAfterEarningsRelease(underlying) && !thetaProfile)
             {
                 SetTargetHoldingsToZeroAfterEarnings(underlying);
                 return;
             }
             if (
-                !IsPreparingEarningsRelease(underlying)
+                (!thetaProfile && !IsPreparingEarningsRelease(underlying))
                 || !TargetPortfolios.ContainsKey(underlying)
             )
             {
@@ -509,7 +518,8 @@ namespace QuantConnect.Algorithm.CSharp.Earnings
 
                     // Delaying adding highly liquid options to target portfolio until last trading session before release to allow room for spot moves.
                     // Liquidity is only knowable for a carried contract; one we have not subscribed yet is not delayed.
-                    bool skipToday = Securities.TryGetValue(option, out Security optionSecurity) &&
+                    bool skipToday = !UseThetaProfile(underlying) &&
+                                     Securities.TryGetValue(option, out Security optionSecurity) &&
                                      optionSecurity is Option security &&
                                      IsPresumablyLiquid(security) && Time.Date < nextReleaseDate && quantity < 0;
                     if (skipToday)
@@ -645,7 +655,9 @@ namespace QuantConnect.Algorithm.CSharp.Earnings
                         continue;
                     }
                     decimal quantity = (int)kvp.Value.Quantity;
-                    double utility = CollectionExtensions.GetValueOrDefault(targetPortfolio.ResultStressTestDs.MarginalUtilityByHolding, kvp.Key, 0);
+                    double utility = targetPortfolio.MarginalUtility.Count > 0
+                        ? CollectionExtensions.GetValueOrDefault(targetPortfolio.MarginalUtility, kvp.Key, 0)
+                        : CollectionExtensions.GetValueOrDefault(targetPortfolio.ResultStressTestDs.MarginalUtilityByHolding, kvp.Key, 0);
                     // The IV map is keyed by the wire string, which need not match Symbol.Value spacing.
                     double entryIv = CollectionExtensions.GetValueOrDefault(targetPortfolio.Ivs, symbol.Value,
                         CollectionExtensions.GetValueOrDefault(targetPortfolio.Ivs, kvp.Key, 0));
@@ -744,7 +756,6 @@ namespace QuantConnect.Algorithm.CSharp.Earnings
                 TargetPortfolios[Securities[pfUnderlying].Symbol] = new();
             }
 
-            bool loggedBestPresumedIv = false;
             bool loggedBestMarginalUtil = false;
             
             foreach (TargetPortfolioPb pf in targetPfs.OrderBy(pf => pf.Objective).Reverse())
@@ -752,12 +763,6 @@ namespace QuantConnect.Algorithm.CSharp.Earnings
                 Symbol pfSymbol = string.IsNullOrEmpty(pf.Underlying) || !Securities.ContainsKey(pf.Underlying)
                     ? underlying
                     : Securities[pf.Underlying].Symbol;
-
-                if (!loggedBestPresumedIv)
-                {
-                    Log($"{Time} OnTargetPortfolios, Presumed Fill IVs:\n{string.Join("\n", pf.Ivs.Select(kvp => $"{kvp.Key}: {kvp.Value:0.000}"))}");
-                    loggedBestPresumedIv = true;
-                }
                 
                 pf.Ivs.DoForEach(kvp =>
                 {
@@ -785,7 +790,9 @@ namespace QuantConnect.Algorithm.CSharp.Earnings
                     TargetPortfolios[underlying] = new List<TargetPortfolioPb> { pf };
                 }
 
-                foreach (var kvp in pf.ResultStressTestDs.MarginalUtilityByHolding) // Includes dNLV and a utility for going delta neutral (should split)
+                foreach (var kvp in (pf.MarginalUtility.Count > 0
+                             ? pf.MarginalUtility
+                             : pf.ResultStressTestDs.MarginalUtilityByHolding)) // Includes dNLV and a utility for going delta neutral (should split)
                 {
                     Symbol symbol = ResolveOptionContract(underlying, kvp.Key);
                     if (symbol != null &&
@@ -801,6 +808,9 @@ namespace QuantConnect.Algorithm.CSharp.Earnings
                         }
                     }
                 }
+                Log($"{Time} TargetPortfolio {pf.Underlying}: objective={pf.Objective:0.00} " +
+                    $"totalUtility={pf.TotalUtility:0.00} equity={pf.Equity:0} " +
+                    $"marginalUtilities={pf.MarginalUtility.Count}");
             }
 
             // This overrides the risk scenario set to achieve delta neutral. Dont want that when PricingStategy is going delta neutral.
@@ -996,7 +1006,7 @@ namespace QuantConnect.Algorithm.CSharp.Earnings
         internal bool IsPresumablyLiquid(Option option)
         {
             OptionContractWrap ocw = OptionContractWrap.E(this, option, Time.Date);
-            double absDelta = Math.Abs(ocw.Delta(MidIV(option.Symbol)));
+            double absDelta = Math.Abs(ocw.Delta(MidIVSsviRisk(option.Symbol)));
             return ocw.DaysToExpiration() / 365 < 0.1 && absDelta < 0.8 && absDelta > 0.2;
         }
 
@@ -1083,19 +1093,12 @@ namespace QuantConnect.Algorithm.CSharp.Earnings
             return (dt - TimeSpan.FromDays(days)) + dt.TimeOfDay;
         }
 
-        private static bool IsValidMarketDataSnap(MarketDataSnapByUnderlyingPb snap)
-        {
-            return
-                snap != null &&
-                !string.IsNullOrEmpty(snap.Ts) &&
-                snap.OptionQuotes.Count > 0;
-        }
-
         private Dictionary<string, HoldingPb> PortfolioOptionHoldings(Symbol underlying)
         {
             var holdings = Portfolio
                 .Where(kvp =>
                     kvp.Value.Quantity != 0 && kvp.Key.SecurityType == SecurityType.Option &&
+                    ((Option)Securities[kvp.Key]).Expiry >= Time.Date &&
                     kvp.Key.Underlying == underlying).ToDictionary(kvp => kvp.Key.Value, kvp => new HoldingPb()
                 {
                     Symbol = kvp.Key.Value,
@@ -1127,25 +1130,75 @@ namespace QuantConnect.Algorithm.CSharp.Earnings
                 .Where(kvp => kvp.Key.SecurityType == SecurityType.Option && Underlying(kvp.Key) == underlying)
                 .Sum(kvp => (int)Math.Abs(kvp.Value.Quantity));
 
-        private void RequestTargetPortfolios(Symbol underlying, bool force = false)
-        { 
+        /// <summary>Underlyings whose suppression has been logged once (see the backtest request rule).</summary>
+        private readonly HashSet<Symbol> TargetPortfolioSkipLogged = new();
+
+        /// <summary>
+        /// The stress methodology that matches the book being requested. Theta capture owns its
+        /// corner widths, so its stress delta is measured at those nodes; the earnings path keeps
+        /// the dense gap-weighted methodology.
+        /// </summary>
+        private StressTestMethodPb StressTestMethodFor(Symbol underlying) =>
+            UseThetaProfile(underlying) ? StressTestMethodPb.ThetaTarget : StressTestMethodPb.Earnings;
+
+        private void RequestTargetPortfolios(Symbol underlying, bool force = false, bool scheduled = false)
+        {
             try
             {
+                // Backtest request rule: ask Mind at most until a book exists, and only from the
+                // schedule. The fill path used to request one portfolio per option fill (OnOptionFill),
+                // and the 0.5%-move path per move; in a backtest the solver has nothing new to say
+                // after the first answer, so those rows were pure round-trip and pacing time.
+                // Force calls (algorithm start, external command) still go through: they are explicit.
+                if (!LiveMode && !force &&
+                    (Cfg.BacktestRequestPortfolioOnScheduleOnly ||
+                     Cfg.BacktestRequestPortfolioOnEmptyTargetPortfolioAndScheduleOnly))
+                {
+                    bool havePortfolios = TargetPortfolios.TryGetValue(underlying, out List<TargetPortfolioPb> existingBook)
+                                          && existingBook.Count > 0;
+                    // Schedule-only: every scheduled fetch gets through (SOD and pre-close) even when
+                    // a book exists — that IS the recalibration. The older empty-book rule additionally
+                    // stops once a book is present, which left the whole run with a single solve.
+                    bool blocked = !scheduled ||
+                                   (!Cfg.BacktestRequestPortfolioOnScheduleOnly && havePortfolios);
+                    if (blocked)
+                    {
+                        if (TargetPortfolioSkipLogged.Add(underlying))
+                        {
+                            Log($"{Time} RequestTargetPortfolios(): backtest rule — {(scheduled ? "target book already present (empty-book mode)" : "not a scheduled request")} " +
+                                $"for {underlying}; scheduled re-solves are {(Cfg.BacktestRequestPortfolioOnScheduleOnly ? "enabled" : "disabled")}. " +
+                                $"Suppressing this request (logged once per underlying).");
+                        }
+                        return;
+                    }
+                }
+
                 HashSet<MarketRegime> regimes = ActiveRegimes.TryGetValue(ToEquity(underlying), out regimes)
                     ? regimes
                     : new HashSet<MarketRegime>();
 
-                // Contracts the solver would be asked for, needed by the gate below.
-                int requestNContracts =
-                    RequestContractsHandlers.TryGetValue(underlying, out RequestContractsHandler contractsHandler)
+                // Contracts the solver would be asked for, needed by the gate below. Theta capture
+                // is a post-earnings book with its own size; it must not inherit the earnings
+                // schedule, whose windows are anchored to the NEXT release and are empty here.
+                bool thetaProfile = UseThetaProfile(underlying);
+                int requestNContracts = thetaProfile
+                    ? Math.Max(1, Cfg.ThetaTargetContracts)
+                    : RequestContractsHandlers.TryGetValue(underlying, out RequestContractsHandler contractsHandler)
                         ? contractsHandler.GetContractsRequested()
                         : 0;
                 int heldContracts = HeldOptionContracts(underlying);
 
-                if (!LiveMode && requestNContracts <= heldContracts)
+                if (!LiveMode && !thetaProfile && requestNContracts <= heldContracts)  // refactor contractsLimit to UsedMarginLimit
                 {
                     Log($"{Time} RequestTargetPortfolios(): Backtest mode. Already reached backtest limit of {Cfg.RequestContractsSchedulesBacktestNMaximum} for contracts. heldContracts={heldContracts}");
-                    TargetPortfolios[underlying].Clear();
+                    // The key only exists once a portfolio has been received. Indexing it threw
+                    // KeyNotFoundException('AMAT') straight into the catch below, so the request was
+                    // never sent and the sync on the next line never ran - the algo then kept trading
+                    // against whatever target map it already had.
+                    if (TargetPortfolios.TryGetValue(underlying, out List<TargetPortfolioPb> cachedPortfolios))
+                    {
+                        cachedPortfolios.Clear();
+                    }
                     SetTargetHoldingsFromTargetPortfolios();
                     return;
                 }
@@ -1157,13 +1210,14 @@ namespace QuantConnect.Algorithm.CSharp.Earnings
                     // so name the reason on the way out.
                     string skip = null;
                     if (IsWarmingUp) skip = "warming up";
-                    else if (!regimes.Contains(MarketRegime.PreEarningsRelease))
+                    else if (!thetaProfile && !regimes.Contains(MarketRegime.PreEarningsRelease))
                         skip = $"regime=[{string.Join(",", regimes)}] has no PreEarningsRelease";
                     else if (!IsMyMarketOpen(symbolSubscribed)) skip = "market closed";
-                    else if (!IsPreparingEarningsRelease(underlying))
+                    else if (!thetaProfile && !IsPreparingEarningsRelease(underlying))
                         skip = $"release={NextReleaseDate(underlying):yyyy-MM-dd} is outside the preparation window";
-                    else if (!IsPastEarningsEntryStartTime(underlying)) skip = "before the earnings entry start time";
-                    else if (requestNContracts == heldContracts)
+                    else if (!thetaProfile && !IsPastEarningsEntryStartTime(underlying))
+                        skip = "before the earnings entry start time";
+                    else if (!thetaProfile && requestNContracts == heldContracts)
                         skip = $"nothing to solve — the request would ask for {requestNContracts} contracts and the book already holds " +
                                $"{heldContracts}; the solver cannot produce a different portfolio from the same size";
                     if (skip != null)
@@ -1188,7 +1242,28 @@ namespace QuantConnect.Algorithm.CSharp.Earnings
                     Ts = Time.ToString(DatetTmeFmtProto, CultureInfo.InvariantCulture),
                     Underlying = underlying,
                     NContracts = requestNContracts,
-                    AlgoMode = LiveMode ? AlgoModePb.Live : AlgoModePb.Backtest
+                    // Mind returns at most this many portfolios; the proto field is the single
+                    // source of truth (0 would fall back to the server env cap).
+                    NPortfolios = Math.Max(1, Cfg.MaxTargetPortfolios),
+                    AlgoMode = LiveMode ? AlgoModePb.Live : AlgoModePb.Backtest,
+                    // Post-earnings carry book vs pre-earnings event book. Old servers ignore the
+                    // field (proto3 default 0), so this is wire-compatible in both directions.
+                    Profile = UseThetaProfile(underlying) ? ProfilePb.ThetaCapture : ProfilePb.VegaCapture,
+                    // Theta capture measures its stress delta at the solver's own corner nodes;
+                    // the pre-earnings book keeps the dense earnings methodology.
+                    StressTestMethod = StressTestMethodFor(underlying),
+                    ThetaMarginBudget = Cfg.ThetaMarginBudget.TryGetValue(underlying.Value, out double marginBudget) ? marginBudget : Cfg.ThetaMarginBudget[CfgDefault],
+                    // ThetaMarginScan (proto field 11) is RETIRED. The server ignores it; margin is
+                    // the IBKR/OCC TIMS scan only: each underlying at the worst of ten spot points
+                    // (±15 % in 3 % steps, sticky strike), class requirements summed, initial =
+                    // 110 % of maintenance. The scan kind is a server setting
+                    // (THETA_MARGIN_SCAN_KIND), never a request input. Do not send the BUDGET in
+                    // this slot again — that is what the old fallback did.
+                    // Corner/wing as quantiles of the gap distribution — the same three numbers the
+                    // stress-test request carries, so both planes describe the same shock width.
+                    CornerSigma = Cfg.ThetaCornerSigma,
+                    WingSigma = Cfg.ThetaWingSigma,
+                    GapWindowDays = Cfg.ThetaGapWindowDays
                 };
                 requestTargetPortfolios.Holdings.Add(PortfolioOptionHoldings(underlying));
                 
@@ -1200,7 +1275,7 @@ namespace QuantConnect.Algorithm.CSharp.Earnings
                 else
                 {
                     Log($"{Time} FetchTargetPortfolios: {underlying}, force={force}. No valid SSVI parameters found. Not fetching target portfolios. Scheduling next try in 1min");
-                    Schedule.On(DateRules.Today, TimeRules.At(Time.TimeOfDay + TimeSpan.FromMinutes(1)), () => RequestTargetPortfolios(underlying));
+                    Schedule.On(DateRules.Today, TimeRules.At(Time.TimeOfDay + TimeSpan.FromMinutes(1)), () => RequestTargetPortfolios(underlying, scheduled: true));
                     return;
                 }
 
@@ -1307,7 +1382,13 @@ namespace QuantConnect.Algorithm.CSharp.Earnings
             {
                 Ts = Time.ToString(DatetTmeFmtProto, CultureInfo.InvariantCulture),
                 Underlying = underlying,
-                AlgoMode = LiveMode ? AlgoModePb.Live : AlgoModePb.Backtest
+                AlgoMode = LiveMode ? AlgoModePb.Live : AlgoModePb.Backtest,
+                // Same shock distance as the target-portfolio request: the EOD hedge reads this
+                // grid, so a mismatch would size the hedge off a different profile than the book.
+                CornerSigma = Cfg.ThetaCornerSigma,
+                WingSigma = Cfg.ThetaWingSigma,
+                GapWindowDays = Cfg.ThetaGapWindowDays,
+                StressTestMethod = StressTestMethodFor(underlying)
             };
             requestStressTestDs.Params.AddRange(IVSSSVIParamsToPb(underlying,
                 CurrentSurfaceParams(equity)));
@@ -1458,15 +1539,42 @@ namespace QuantConnect.Algorithm.CSharp.Earnings
             
             Log($"{Time} OnSSVISurfaceUpdated(): ...");
                 
+            if (!IvSurfaceSsviExecution.TryGetValue(e.Equity, out IIVSurface executionSurface))
+            {
+                LogOncePerDay($"OnSurfaceUpdated:NoExecutionSurface:{e.Equity.Symbol.Value}",
+                    $"{Time} OnSurfaceUpdated(): {e.Equity} has no execution surface yet — scenario refresh skipped.");
+                return;
+            }
+
             List<PfRiskScenarioPb> scenarios = new();
             // Only need scenarios for the targetHoldings
             foreach ((Symbol symbol, decimal targetQ) in TargetHoldings.Where(kvp => kvp.Key.SecurityType == SecurityType.Option))
             {
+                // A target can name a contract we never subscribed: the book is resolved against the
+                // session chain and the subscription sync may not have carried it yet (or the resolved
+                // symbol and the subscribed one differ by SID). Indexing Portfolio/Securities there
+                // killed the run with KeyNotFoundException('AMAT 280121C00600000'), so skip and say so.
+                if (!Securities.TryGetValue(symbol, out Security security) || security is not Option option)
+                {
+                    LogOncePerDay($"OnSurfaceUpdated:NotSubscribed:{symbol.Value}",
+                        $"{Time} OnSurfaceUpdated(): target holding {symbol.Value} has no subscription — excluded from the scenario refresh.");
+                    continue;
+                }
+
                 decimal orderQ = targetQ - Portfolio[symbol].Quantity;
                 if (orderQ == 0) continue;
-                    
-                Option option = Securities[symbol] as Option;
-                double midIv = IvSurfaceSsviExecution[e.Equity].IV(option);
+
+                // A target can name an expiry the execution surface does not fit (expired today, or a
+                // tenor the request's params omitted). Throwing here killed the run; skip the leg for
+                // this scenario refresh and say so once per contract per day.
+                if (!executionSurface.HasParams(option))
+                {
+                    LogOncePerDay($"OnSurfaceUpdated:NoTenor:{symbol.Value}",
+                        $"{Time} OnSurfaceUpdated(): execution surface has no tenor for {symbol.Value} " +
+                        $"(expiry {option.Expiry:yyyy-MM-dd}) — excluded from the scenario refresh.");
+                    continue;
+                }
+                double midIv = executionSurface.IV(option);
                 float ivSpread = (float)(IvAsk(symbol) - IvBid(symbol));
                 float entryIvSsvi = (float)midIv - Math.Sign(orderQ) * ivSpread / 2;
                 decimal midPriceUnderlying = MidPrice(e.Equity.Symbol);
@@ -1573,7 +1681,7 @@ namespace QuantConnect.Algorithm.CSharp.Earnings
             if (IsWarmingUp || !IsMyMarketOpen(symbolSubscribed)) return;
             ExecuteScheduledTargetPortfolioFetch = false;
 
-            Cfg.Ticker.DoForEach(s => RequestTargetPortfolios(Securities[s].Symbol));
+            Cfg.Ticker.DoForEach(s => RequestTargetPortfolios(Securities[s].Symbol, scheduled: true));
         }
 
         private void FetchPfRiskScenarios()
@@ -1585,6 +1693,9 @@ namespace QuantConnect.Algorithm.CSharp.Earnings
 
         private void SetTargetHoldingsToZeroAfterEarnings(Symbol underlying)
         {
+            // A theta-capture book IS the post-earnings position: flattening it here would undo
+            // every target the profile just produced.
+            if (UseThetaProfile(underlying)) return;
             if (IsAfterEarningsRelease(underlying))
             {
                 string pfBeforeStr = string.Join(", ",
@@ -1606,6 +1717,7 @@ namespace QuantConnect.Algorithm.CSharp.Earnings
         {
             base.OnEndOfAlgorithm();
             _surfaceStreamClient?.Dispose();
+            pricer?.Dispose();
             rMQClient.Dispose();
         }
     }

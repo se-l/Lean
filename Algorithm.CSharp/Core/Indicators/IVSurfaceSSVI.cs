@@ -65,6 +65,18 @@ namespace QuantConnect.Algorithm.CSharp.Core.Indicators
             return IV(OptionContractWrap.E(_algo, option, calcDate).MoneynessFwdLn(), option.Expiry, option.Right, calcDate);
         }
 
+        /// <summary>
+        /// Stick-Strike
+        /// </summary>
+        /// <param name="option"></param>
+        /// <param name="spot"></param>
+        /// <returns></returns>
+        public double IV(Option option, decimal spot)
+        {
+            DateTime calcDate = _algo.Time.Date;
+            return IV(OptionContractWrap.E(_algo, option, calcDate).MoneynessFwdLn(spot), option.Expiry, option.Right, calcDate);
+        }
+
         public double IV(double k, DateTime tenor, OptionRight right, DateTime calcDate)
         {
             if (!IsCalibrated) throw new InvalidOperationException($"IVSurface is not calibrated: Underlying={Underlying}");

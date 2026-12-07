@@ -144,7 +144,7 @@ namespace QuantConnect.Algorithm.CSharp.Core.Risk
                     case bool b: sample = b ? 1d : 0d; break;
                     default: continue;   // strings / nulls have no metric representation
                 }
-                OpenTelemetryLogHandler.Metric(Prefix + Snake(property.Name), sample, attributes);
+                OpenTelemetryLogHandler.Metric(Prefix + Snake(property.Name), sample, attributes, _algo.Time.ConvertToUtc(_algo.TimeZone));
             }
         }
 

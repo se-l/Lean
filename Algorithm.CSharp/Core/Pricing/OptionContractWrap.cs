@@ -24,17 +24,30 @@ namespace QuantConnect.Algorithm.CSharp.Core.Pricing
         private Func<double, decimal, decimal, double[]> GreeksBatch { get; }
 
         /// <summary>One request for every greek of this node; null when the pricer has no batch command.</summary>
-        private double[] JuliaGreeks(double sigma, decimal? s = null, decimal? p = null, string yieldCurve = "YC")
+        private double[] PricerGreeks(double sigma, decimal? s = null, decimal? p = null, string yieldCurve = "YC")
         {
             double _s = (double)(s ?? _algo.MidPrice(UnderlyingSymbol));
             double _p = (double)(p ?? _algo.MidPrice(Contract.Symbol));
             if (InvalidInputs(_p, _s, sigma)) return null;
-            return _algo.julia.Greeks(isCall, _s, k, T(), sigma, _p, GetCalcTimeUtc(), UnderlyingSymbol.Value, yieldCurve);
+            // Ask for exactly the greeks this run needs. Each masked entry is its own FD solve on the
+            // server, so the mask is most of the call's cost; anything excluded comes back NaN and
+            // FromBatch falls back to the single-greek request.
+            ushort mask = GreekMask.Parse(_algo.Cfg.PricerGreekMask);
+            return _algo.pricer.Greeks(isCall, _s, k, T(), sigma, _p, GetCalcTimeUtc(), UnderlyingSymbol.Value, yieldCurve,
+                dSpot: SpotBump(_s), greekMask: mask);
         }
 
         private double Tenor { get; set; }
         private const int Multiplier = 100;
         public const double Accuracy = 0.001;
+
+        /// <summary>
+        /// Spot bump for the FD spot Greeks. The price grid's spacing is ~1-2% of S;
+        /// a fixed 0.1 is below it for high-priced underlyings, making the second
+        /// difference interpolation noise. 2% of S with a 0.1 floor keeps Gamma
+        /// converged for the FD spot Greeks.
+        /// </summary>
+        private static double SpotBump(double s) => Math.Max(0.1, 0.02 * s);
 
         private readonly Foundations _algo;
         private static readonly Dictionary<(Symbol, DateTime), OptionContractWrap> instances = new();
@@ -49,19 +62,19 @@ namespace QuantConnect.Algorithm.CSharp.Core.Pricing
             Contract = contract;
             UnderlyingSymbol = contract.Underlying.Symbol;
 
-            IV            = Cache((decimal? p, decimal? s, double accuracy) => { PricingCallSite.Count("IV"); return JuliaIV(p, s); }, (p, s, accuracy) => (p, s, accuracy));
-            DeltaCached    = Cache((double iv, decimal s, decimal p) => JuliaDelta(iv, s, p),         (iv, s, p) => (iv, s, p));
-            GammaCached    = Cache((double iv, decimal s, decimal p) => JuliaGamma(iv, s, p),         (iv, s, p) => (iv, s, p));
-            ThetaCached    = Cache((double iv, decimal s, decimal p) => JuliaTheta(iv, s, p),         (iv, s, p) => (iv, s, p));
-            VegaCached     = Cache((double iv, decimal s, decimal p) => JuliaVega(iv, s, p),          (iv, s, p) => (iv, s, p));
-            SpeedCached    = Cache((double iv, decimal s, decimal p) => JuliaSpeed(iv, s, p),         (iv, s, p) => (iv, s, p));
-            GammaDecayCached = Cache((double iv, decimal s, decimal p) => JuliaGammaDecay(iv, s, p), (iv, s, p) => (iv, s, p));
-            GammaVolCached   = Cache((double iv, decimal s, decimal p) => JuliaGammaVol(iv, s, p),   (iv, s, p) => (iv, s, p));
-            ThetaDecayCached = Cache((double iv, decimal s, decimal p) => JuliaThetaDecay(iv, s, p), (iv, s, p) => (iv, s, p));
-            VegaDecayCached  = Cache((double iv, decimal s, decimal p) => JuliaVegaDecay(iv, s, p),  (iv, s, p) => (iv, s, p));
-            VannaCached    = Cache((double iv, decimal s, decimal p) => JuliaVanna(iv, s, p),         (iv, s, p) => (iv, s, p));
-            GreeksBatch    = Cache((double iv, decimal s, decimal p) => JuliaGreeks(iv, s, p),        (iv, s, p) => (iv, s, p));
-            VolgaCached    = Cache((double iv, decimal s, decimal p) => JuliaVolga(iv, s, p),         (iv, s, p) => (iv, s, p));
+            IV            = Cache((decimal? p, decimal? s, double accuracy) => PricerIV(p, s, accuracy), (p, s, accuracy) => (p, s, accuracy));
+            DeltaCached    = Cache((double iv, decimal s, decimal p) => PricerDelta(iv, s, p),         (iv, s, p) => (iv, s, p));
+            GammaCached    = Cache((double iv, decimal s, decimal p) => PricerGamma(iv, s, p),         (iv, s, p) => (iv, s, p));
+            ThetaCached    = Cache((double iv, decimal s, decimal p) => PricerTheta(iv, s, p),         (iv, s, p) => (iv, s, p));
+            VegaCached     = Cache((double iv, decimal s, decimal p) => PricerVega(iv, s, p),          (iv, s, p) => (iv, s, p));
+            SpeedCached    = Cache((double iv, decimal s, decimal p) => PricerSpeed(iv, s, p),         (iv, s, p) => (iv, s, p));
+            GammaDecayCached = Cache((double iv, decimal s, decimal p) => PricerGammaDecay(iv, s, p), (iv, s, p) => (iv, s, p));
+            GammaVolCached   = Cache((double iv, decimal s, decimal p) => PricerGammaVol(iv, s, p),   (iv, s, p) => (iv, s, p));
+            ThetaDecayCached = Cache((double iv, decimal s, decimal p) => PricerThetaDecay(iv, s, p), (iv, s, p) => (iv, s, p));
+            VegaDecayCached  = Cache((double iv, decimal s, decimal p) => PricerVegaDecay(iv, s, p),  (iv, s, p) => (iv, s, p));
+            VannaCached    = Cache((double iv, decimal s, decimal p) => PricerVanna(iv, s, p),         (iv, s, p) => (iv, s, p));
+            GreeksBatch    = Cache((double iv, decimal s, decimal p) => PricerGreeks(iv, s, p),        (iv, s, p) => (iv, s, p));
+            VolgaCached    = Cache((double iv, decimal s, decimal p) => PricerVolga(iv, s, p),         (iv, s, p) => (iv, s, p));
 
             this.calculationDate = calculationDate.TimeOfDay.TotalSeconds == 0
                 ? calculationDate.Date.AddHours(9.5)
@@ -123,17 +136,18 @@ namespace QuantConnect.Algorithm.CSharp.Core.Pricing
             var calcTime = GetCalcTimeUtc();
             var tenor = T();
 
-            // Local replica of the pricer's get_mny_fwd (PricerZMQ.jl:255-282): the same curve and
+            // Local replica of the pricer's get_mny_fwd (the old pricer): the same curve and
             // dividend enrichment, float32 math. One reconciliation probe per (ticker, calc date)
             // keeps the replica honest; once trusted, no RPC at all — the 118k-calls/157s line
             // this removes was pure round-trip latency for a value computable in ~10 FLOPs.
             return MoneynessForward.MnyFwd(UnderlyingSymbol.Value, _s, k, tenor, calcTime,
-                rpcProbe: () => _algo.julia.MnyFwd(_s, k, tenor, calcTime, UnderlyingSymbol.Value));
+                rpcProbe: () => _algo.pricer.MnyFwd(_s, k, tenor, calcTime, UnderlyingSymbol.Value));
         }
 
         public double MoneynessFwdLn() => Math.Log(MoneynessFwd());
+        public double MoneynessFwdLn(decimal spot) => Math.Log(MoneynessFwd(spot));
 
-        // ── Julia call helpers ───────────────────────────────────────────────────
+        // ── Rust pricing call helpers ───────────────────────────────────────────────────
 
         private long GetCalcTimeUtc() =>
             new DateTimeOffset(calculationDate, TimeSpan.Zero).ToUnixTimeSeconds();
@@ -142,7 +156,7 @@ namespace QuantConnect.Algorithm.CSharp.Core.Pricing
         private double P() => (double)_algo.MidPrice(Contract.Symbol);
         private double T() => ToTenor(Contract.Expiry, _algo.Time);
 
-        // ── Public Julia wrappers ────────────────────────────────────────────────
+        // ── Public Rust pricing wrappers ────────────────────────────────────────────────
 
         private static bool InvalidInputs(double? p, double? s) =>
             (p.HasValue && p.Value <= 0) || (s.HasValue && s.Value <= 0);
@@ -152,118 +166,128 @@ namespace QuantConnect.Algorithm.CSharp.Core.Pricing
             (s.HasValue && s.Value <= 0) ||
             (sigma.HasValue && !double.IsFinite(sigma.Value));
 
-        private double JuliaPrice(double sigma, decimal? s = null, decimal? p = null, string yieldCurve = "YC")
+        private double PricerPrice(double sigma, decimal? s = null, decimal? p = null, string yieldCurve = "YC")
         {
             double _s = (double)(s ?? _algo.MidPrice(UnderlyingSymbol));
             double _p = (double)(p ?? _algo.MidPrice(Contract.Symbol));
-            return InvalidInputs(_p, _s, sigma) ? double.NaN : _algo.julia.Price(isCall, _s, k, T(), sigma, _p, GetCalcTimeUtc(), UnderlyingSymbol.Value, yieldCurve);
+            return InvalidInputs(_p, _s, sigma) ? double.NaN : _algo.pricer.Price(isCall, _s, k, T(), sigma, _p, GetCalcTimeUtc(), UnderlyingSymbol.Value, yieldCurve);
         }
 
-        private double JuliaIV(decimal? p = null, decimal? s = null, string yieldCurve = "YC")
+        private double PricerIV(decimal? p = null, decimal? s = null, double accuracy = Accuracy, string yieldCurve = "YC")
         {
             double _s = (double)(s ?? _algo.MidPrice(UnderlyingSymbol));
             double _p = (double)(p ?? _algo.MidPrice(Contract.Symbol));
 
-            // Pricer-cache first (the IV is the plane's primary product): serves the feeder's
-            // solved IV for this exact node; on miss the request is published (non-blocking) and
-            // the ZMQ solver answers below. The warmup gate is warmup-based, not mode-based —
-            // backtests train the feeder on the sim data through the same path.
-            var cache = (_algo as Earnings.EarningsAlgorithm)?.PricerCache;
-            if (cache != null)
+            if (InvalidInputs(_p, _s)) return double.NaN;
+
+            // Solver hygiene: the bisection used to start from [1e-4, 5.0], which spends ~8 iterations
+            // just finding the region. The surface already knows the vol, so bracket around it. The
+            // caller's `accuracy` is finally sent as the absolute price tolerance; before this it never
+            // reached the pricer (it used its 1e-6 default and the constant only fed the QLNet path).
+            float volMin = 0f, volMax = 0f;
+            if (_algo.Cfg.IvBracketFromSurface)
             {
-                var served = cache.TryLookupIV(UnderlyingSymbol.Value, isCall, k, T(), _s, _p);
-                if (served.HasValue)
+                var equity = _algo.ToEquity(UnderlyingSymbol);
+                if (_algo.IvSurfaceSsviRisk.TryGetValue(equity, out QuantConnect.Algorithm.CSharp.Core.Indicators.IIVSurface surface) &&
+                    surface is QuantConnect.Algorithm.CSharp.Core.Indicators.IVSurfaceSSVI ssvi &&
+                    ssvi.IsCalibrated && ssvi.HasParams(Contract))
                 {
-                    return served.Value;
+                    double sigmaSurface = ssvi.IV(Contract);
+                    if (double.IsFinite(sigmaSurface) && sigmaSurface > 0.01)
+                    {
+                        double fraction = Math.Max(0.05, _algo.Cfg.IvBracketFraction);
+                        volMin = (float)(sigmaSurface * (1.0 - fraction));
+                        volMax = (float)(sigmaSurface * (1.0 + fraction));
+                    }
                 }
-                cache.PublishRequest(UnderlyingSymbol.Value, isCall, k, T(), _s, _p, GetCalcTimeUtc());
             }
 
-            return InvalidInputs(_p, _s) ? double.NaN : _algo.julia.IV(isCall, _s, k, T(), _p, GetCalcTimeUtc(), UnderlyingSymbol.Value, yieldCurve);
+            return _algo.pricer.IV(isCall, _s, k, T(), _p, GetCalcTimeUtc(), UnderlyingSymbol.Value, yieldCurve,
+                volMin: volMin, volMax: volMax, tol: (float)accuracy);
         }
 
-        private double JuliaDelta(double sigma, decimal? s = null, decimal? p = null, string yieldCurve = "YC")
+        private double PricerDelta(double sigma, decimal? s = null, decimal? p = null, string yieldCurve = "YC")
         {
             double _s = (double)(s ?? _algo.MidPrice(UnderlyingSymbol));
             double _p = (double)(p ?? _algo.MidPrice(Contract.Symbol));
-            return InvalidInputs(_p, _s, sigma) ? double.NaN : _algo.julia.Delta(isCall, _s, k, T(), sigma, _p, GetCalcTimeUtc(), UnderlyingSymbol.Value, yieldCurve);
+            return InvalidInputs(_p, _s, sigma) ? double.NaN : _algo.pricer.Delta(isCall, _s, k, T(), sigma, _p, GetCalcTimeUtc(), UnderlyingSymbol.Value, yieldCurve, dSpot: SpotBump(_s));
         }
 
-        private double JuliaGamma(double sigma, decimal? s = null, decimal? p = null, string yieldCurve = "YC")
+        private double PricerGamma(double sigma, decimal? s = null, decimal? p = null, string yieldCurve = "YC")
         {
             double _s = (double)(s ?? _algo.MidPrice(UnderlyingSymbol));
             double _p = (double)(p ?? _algo.MidPrice(Contract.Symbol));
-            return InvalidInputs(_p, _s, sigma) ? double.NaN : _algo.julia.Gamma(isCall, _s, k, T(), sigma, _p, GetCalcTimeUtc(), UnderlyingSymbol.Value, yieldCurve);
+            return InvalidInputs(_p, _s, sigma) ? double.NaN : _algo.pricer.Gamma(isCall, _s, k, T(), sigma, _p, GetCalcTimeUtc(), UnderlyingSymbol.Value, yieldCurve, dSpot: SpotBump(_s));
         }
 
-        private double JuliaTheta(double sigma, decimal? s = null, decimal? p = null, string yieldCurve = "YC")
+        private double PricerTheta(double sigma, decimal? s = null, decimal? p = null, string yieldCurve = "YC")
         {
             double _s = (double)(s ?? _algo.MidPrice(UnderlyingSymbol));
             double _p = (double)(p ?? _algo.MidPrice(Contract.Symbol));
-            return InvalidInputs(_p, _s, sigma) ? double.NaN : _algo.julia.Theta(isCall, _s, k, T(), sigma, _p, GetCalcTimeUtc(), UnderlyingSymbol.Value, yieldCurve);
+            return InvalidInputs(_p, _s, sigma) ? double.NaN : _algo.pricer.Theta(isCall, _s, k, T(), sigma, _p, GetCalcTimeUtc(), UnderlyingSymbol.Value, yieldCurve);
         }
 
-        private double JuliaVega(double sigma, decimal? s = null, decimal? p = null, string yieldCurve = "YC")
+        private double PricerVega(double sigma, decimal? s = null, decimal? p = null, string yieldCurve = "YC")
         {
             double _s = (double)(s ?? _algo.MidPrice(UnderlyingSymbol));
             double _p = (double)(p ?? _algo.MidPrice(Contract.Symbol));
-            return InvalidInputs(_p, _s, sigma) ? double.NaN : _algo.julia.Vega(isCall, _s, k, T(), sigma, _p, GetCalcTimeUtc(), UnderlyingSymbol.Value, yieldCurve);
+            return InvalidInputs(_p, _s, sigma) ? double.NaN : _algo.pricer.Vega(isCall, _s, k, T(), sigma, _p, GetCalcTimeUtc(), UnderlyingSymbol.Value, yieldCurve);
         }
 
-        private double JuliaSpeed(double sigma, decimal? s = null, decimal? p = null, string yieldCurve = "YC")
+        private double PricerSpeed(double sigma, decimal? s = null, decimal? p = null, string yieldCurve = "YC")
         {
             double _s = (double)(s ?? _algo.MidPrice(UnderlyingSymbol));
             double _p = (double)(p ?? _algo.MidPrice(Contract.Symbol));
-            return InvalidInputs(_p, _s, sigma) ? double.NaN : _algo.julia.Speed(isCall, _s, k, T(), sigma, _p, GetCalcTimeUtc(), UnderlyingSymbol.Value, yieldCurve);
+            return InvalidInputs(_p, _s, sigma) ? double.NaN : _algo.pricer.Speed(isCall, _s, k, T(), sigma, _p, GetCalcTimeUtc(), UnderlyingSymbol.Value, yieldCurve, dSpot: SpotBump(_s));
         }
 
-        private double JuliaGammaDecay(double sigma, decimal? s = null, decimal? p = null, string yieldCurve = "YC")
+        private double PricerGammaDecay(double sigma, decimal? s = null, decimal? p = null, string yieldCurve = "YC")
         {
             double _s = (double)(s ?? _algo.MidPrice(UnderlyingSymbol));
             double _p = (double)(p ?? _algo.MidPrice(Contract.Symbol));
-            return InvalidInputs(_p, _s, sigma) ? double.NaN : _algo.julia.GammaDecay(isCall, _s, k, T(), sigma, _p, GetCalcTimeUtc(), UnderlyingSymbol.Value, yieldCurve);
+            return InvalidInputs(_p, _s, sigma) ? double.NaN : _algo.pricer.GammaDecay(isCall, _s, k, T(), sigma, _p, GetCalcTimeUtc(), UnderlyingSymbol.Value, yieldCurve, dSpot: SpotBump(_s));
         }
 
-        private double JuliaGammaVol(double sigma, decimal? s = null, decimal? p = null, string yieldCurve = "YC")
+        private double PricerGammaVol(double sigma, decimal? s = null, decimal? p = null, string yieldCurve = "YC")
         {
             double _s = (double)(s ?? _algo.MidPrice(UnderlyingSymbol));
             double _p = (double)(p ?? _algo.MidPrice(Contract.Symbol));
-            return InvalidInputs(_p, _s, sigma) ? double.NaN : _algo.julia.GammaVol(isCall, _s, k, T(), sigma, _p, GetCalcTimeUtc(), UnderlyingSymbol.Value, yieldCurve);
+            return InvalidInputs(_p, _s, sigma) ? double.NaN : _algo.pricer.GammaVol(isCall, _s, k, T(), sigma, _p, GetCalcTimeUtc(), UnderlyingSymbol.Value, yieldCurve, dSpot: SpotBump(_s));
         }
 
-        private double JuliaThetaDecay(double sigma, decimal? s = null, decimal? p = null, string yieldCurve = "YC")
+        private double PricerThetaDecay(double sigma, decimal? s = null, decimal? p = null, string yieldCurve = "YC")
         {
             double _s = (double)(s ?? _algo.MidPrice(UnderlyingSymbol));
             double _p = (double)(p ?? _algo.MidPrice(Contract.Symbol));
-            return InvalidInputs(_p, _s, sigma) ? double.NaN : _algo.julia.ThetaDecay(isCall, _s, k, T(), sigma, _p, GetCalcTimeUtc(), UnderlyingSymbol.Value, yieldCurve);
+            return InvalidInputs(_p, _s, sigma) ? double.NaN : _algo.pricer.ThetaDecay(isCall, _s, k, T(), sigma, _p, GetCalcTimeUtc(), UnderlyingSymbol.Value, yieldCurve);
         }
 
-        private double JuliaVegaDecay(double sigma, decimal? s = null, decimal? p = null, string yieldCurve = "YC")
+        private double PricerVegaDecay(double sigma, decimal? s = null, decimal? p = null, string yieldCurve = "YC")
         {
             double _s = (double)(s ?? _algo.MidPrice(UnderlyingSymbol));
             double _p = (double)(p ?? _algo.MidPrice(Contract.Symbol));
-            return InvalidInputs(_p, _s, sigma) ? double.NaN : _algo.julia.VegaDecay(isCall, _s, k, T(), sigma, _p, GetCalcTimeUtc(), UnderlyingSymbol.Value, yieldCurve);
+            return InvalidInputs(_p, _s, sigma) ? double.NaN : _algo.pricer.VegaDecay(isCall, _s, k, T(), sigma, _p, GetCalcTimeUtc(), UnderlyingSymbol.Value, yieldCurve);
         }
 
-        private double JuliaVanna(double sigma, decimal? s = null, decimal? p = null, string yieldCurve = "YC")
+        private double PricerVanna(double sigma, decimal? s = null, decimal? p = null, string yieldCurve = "YC")
         {
             double _s = (double)(s ?? _algo.MidPrice(UnderlyingSymbol));
             double _p = (double)(p ?? _algo.MidPrice(Contract.Symbol));
-            return InvalidInputs(_p, _s, sigma) ? double.NaN : _algo.julia.Vanna(isCall, _s, k, T(), sigma, _p, GetCalcTimeUtc(), UnderlyingSymbol.Value, yieldCurve);
+            return InvalidInputs(_p, _s, sigma) ? double.NaN : _algo.pricer.Vanna(isCall, _s, k, T(), sigma, _p, GetCalcTimeUtc(), UnderlyingSymbol.Value, yieldCurve, dSpot: SpotBump(_s));
         }
 
-        private double JuliaVolga(double sigma, decimal? s = null, decimal? p = null, string yieldCurve = "YC")
+        private double PricerVolga(double sigma, decimal? s = null, decimal? p = null, string yieldCurve = "YC")
         {
             double _s = (double)(s ?? _algo.MidPrice(UnderlyingSymbol));
             double _p = (double)(p ?? _algo.MidPrice(Contract.Symbol));
-            return InvalidInputs(_p, _s, sigma) ? double.NaN : _algo.julia.Volga(isCall, _s, k, T(), sigma, _p, GetCalcTimeUtc(), UnderlyingSymbol.Value, yieldCurve);
+            return InvalidInputs(_p, _s, sigma) ? double.NaN : _algo.pricer.Volga(isCall, _s, k, T(), sigma, _p, GetCalcTimeUtc(), UnderlyingSymbol.Value, yieldCurve);
         }
 
         // ── SetIndependents — kept for callers that pre-warm spot before a greek call ─
 
         /// <summary>
         /// Optional pre-warming; spot override is honoured by passing s explicitly to
-        /// Julia wrappers. Volatility override is passed through via the cached greek calls.
+        /// the pricing wrappers. Volatility override is passed through via the cached greek calls.
         /// </summary>
         public void SetIndependents(decimal? spotUnderlyingPrice = null, decimal? spotPrice = null, double? volatility = null)
         {
@@ -292,24 +316,34 @@ namespace QuantConnect.Algorithm.CSharp.Core.Pricing
         private double?  _overrideVol;
 
         private decimal EffectiveSpot(decimal? s)            => s ?? _overrideSpot ?? _algo.MidPrice(UnderlyingSymbol);
-        private decimal EffectiveContractPrice(decimal? p)   => p ?? _overrideContractPrice ?? _algo.MidPrice(Contract.Symbol);
+
+        /// <summary>
+        /// Contract price the model greeks are evaluated at. A live mid when one exists; otherwise
+        /// intrinsic at the current spot.
+        ///
+        /// The pricer REJECTS a non-positive contract price outright (InvalidInputs), so with no
+        /// quote every greek on the contract is NaN even when the IV is perfectly good — which is
+        /// exactly the pre-market case: options do not quote before 09:30, equities do. The price is
+        /// only a validity guard there (the model price is a function of S, K, T, sigma), so
+        /// intrinsic is enough to let delta off the surface T-1 IV be computed at the 09:15 spot.
+        /// </summary>
+        private decimal EffectiveContractPrice(decimal? p)   => p ?? _overrideContractPrice ?? LiveOrModelContractPrice();
+
+        private decimal LiveOrModelContractPrice()
+        {
+            decimal mid = _algo.MidPrice(Contract.Symbol);
+            if (mid > 0) return mid;
+
+            // Floor at a tick-ish value: intrinsic is 0 for an OTM contract and the guard is `> 0`.
+            return Math.Max(Contract.GetIntrinsicValue(EffectiveSpot(null)), 0.01m);
+        }
 
         // ── First-order greeks ───────────────────────────────────────────────────
 
         /// <summary>
-        /// The pricer-cache plane, consulted before every ZMQ greek call: greeks are served only
-        /// from the EXACT node (the feeder solves greeks at the node's IV, so the requested sigma
-        /// must be that node's IV — the sigma gate). The mode distinction is WARMUP, not live-vs-
-        /// backtest: while warming up, lookups only PUBLISH (training the feeder on the data that
-        /// is about to matter — sim dates included; each date gets its own env-hash book) and the
-        /// ZMQ path answers; after warmup completes, the book serves. In both modes the publish is
-        /// non-blocking and Lean's own OCW value caches keep filling as before.
-        /// </summary>
-        /// <summary>
         /// One request per (iv, spot, price) node fills EVERY greek at once: a utility order that touches
         /// delta/gamma/vega/theta/... paid one round trip per greek (~40 per contract, 5.6 ms each);
-        /// this pays one. Falls back to the individual greek when the pricer image predates
-        /// Command.Greeks, or when the batch value is non-finite.
+        /// this pays one. Falls back to the individual greek when the batch value is non-finite.
         /// </summary>
         private double FromBatch(int index, double volatility, Func<double> fallback)
         {
@@ -325,60 +359,58 @@ namespace QuantConnect.Algorithm.CSharp.Core.Pricing
                 GammaVol = 6, ThetaDecay = 7, VegaDecay = 8, Vanna = 9, Volga = 10;
         }
 
-        private double GreekViaCache(string metric, Func<double> zmqCall, double sigma)
-        {
-            PricingCallSite.Count(metric);
-            var cache = (_algo as Earnings.EarningsAlgorithm)?.PricerCache;
-            if (cache == null)
-            {
-                return zmqCall();
-            }
-            if (!Enum.TryParse<PricerCacheClient.GreekKind>(metric, ignoreCase: true, out var kind))
-            {
-                return zmqCall();   // higher-order greeks the feeder doesn't publish (v1)
-            }
-            var served = cache.TryLookupGreek(kind, UnderlyingSymbol.Value, isCall, k, T(),
-                S(), P(), sigma, GetCalcTimeUtc());
-            if (served.HasValue)
-            {
-                return served.Value;
-            }
-            cache.PublishRequest(UnderlyingSymbol.Value, isCall, k, T(), S(), P(), GetCalcTimeUtc());
-            return zmqCall();
-        }
-
         public double Delta(double volatility, decimal spot)
         {
-            PricingCallSite.Count(nameof(Delta));
             return DeltaCached(volatility, spot, EffectiveContractPrice(null));
         }
 
         public double Delta(double volatility) =>
-            GreekViaCache(nameof(Delta), () => FromBatch(GreekIndex.Delta, volatility, () => DeltaCached(volatility, EffectiveSpot(null), EffectiveContractPrice(null))), volatility);
+            FromBatch(GreekIndex.Delta, volatility, () => DeltaCached(volatility, EffectiveSpot(null), EffectiveContractPrice(null)));
+
+        /// <summary>
+        /// Delta at an EXPLICIT spot and contract price, bypassing the sticky SetIndependents
+        /// overrides. Those are set once and never cleared for the life of the cached instance
+        /// (keyed symbol+date, purged only by ClearCache at the close), so a 09:15 pre-market hedge
+        /// that used them would freeze that spot for every later delta of the day.
+        /// </summary>
+        public double Delta(double volatility, decimal spot, decimal price) =>
+            DeltaCached(volatility, spot, price);
 
         public double DeltaXBpUSD(double volatility, decimal dS = 100) =>
             Delta(volatility) * (double)(EffectiveSpot(null) * dS * BP) * Multiplier;
 
         public double Gamma(double volatility, decimal spot)
         {
-            PricingCallSite.Count(nameof(Gamma));
             return GammaCached(volatility, spot, EffectiveContractPrice(null));
         }
 
         public double Gamma(double volatility) =>
-            GreekViaCache(nameof(Gamma), () => FromBatch(GreekIndex.Gamma, volatility, () => GammaCached(volatility, EffectiveSpot(null), EffectiveContractPrice(null))), volatility);
+            FromBatch(GreekIndex.Gamma, volatility, () => GammaCached(volatility, EffectiveSpot(null), EffectiveContractPrice(null)));
 
+        /// <summary>Calendar days per year, for the two time greeks below.</summary>
+        private const double DaysPerYear = 365.0;
+
+        /// <summary>
+        /// Theta in USD per SHARE per CALENDAR DAY.
+        ///
+        /// The pricer returns dP/dt per YEAR: `get_theta_fd` divides the one-step price change by
+        /// d_time = 1/365 of a year. Measured 2026-11-19 on S=K=100, 30d, 20 vol: the pricer returned
+        /// -13.931 while the actual one-day price change was -0.03817 (= -13.931/365). Normalising at
+        /// this boundary — the single place every consumer reads theta through (GreeksPlus,
+        /// Position.ThetaTotal, the RISK line, the CSVs, the utility) — is what keeps the unit honest.
+        /// A divisor at a call site would miss the batch path, which does not go through the single-greek path.
+        /// </summary>
         public double Theta(double volatility, decimal spot)
         {
-            PricingCallSite.Count(nameof(Theta));
-            return ThetaCached(volatility, spot, EffectiveContractPrice(null));
+            return ThetaCached(volatility, spot, EffectiveContractPrice(null)) / DaysPerYear;
         }
 
+        /// <summary>Theta per share per calendar day (see the overload above for the unit derivation).</summary>
         public double Theta(double volatility) =>
-            GreekViaCache(nameof(Theta), () => FromBatch(GreekIndex.Theta, volatility, () => ThetaCached(volatility, EffectiveSpot(null), EffectiveContractPrice(null))), volatility);
+            FromBatch(GreekIndex.Theta, volatility, () => ThetaCached(volatility, EffectiveSpot(null), EffectiveContractPrice(null))) / DaysPerYear;
 
         public double Vega(double volatility) =>
-            GreekViaCache(nameof(Vega), () => FromBatch(GreekIndex.Vega, volatility, () => VegaCached(volatility, EffectiveSpot(null), EffectiveContractPrice(null))), volatility);
+            FromBatch(GreekIndex.Vega, volatility, () => VegaCached(volatility, EffectiveSpot(null), EffectiveContractPrice(null)));
 
         // ── Higher-order greeks ──────────────────────────────────────────────────
 
@@ -388,36 +420,36 @@ namespace QuantConnect.Algorithm.CSharp.Core.Pricing
 
         public double Speed(double volatility)
         {
-            PricingCallSite.Count(nameof(Speed));
             return DS3(volatility);
         }
 
-        /// <summary>dGamma/dt</summary>
+        /// <summary>dGamma/dt per CALENDAR DAY (the pricer's rate is per year; see Theta above).</summary>
         public double GammaDecay(double volatility)
         {
-            PricingCallSite.Count(nameof(GammaDecay));
-            return FromBatch(GreekIndex.GammaDecay, volatility, () => GammaDecayCached(volatility, EffectiveSpot(null), EffectiveContractPrice(null)));
+            return FromBatch(GreekIndex.GammaDecay, volatility, () => GammaDecayCached(volatility, EffectiveSpot(null), EffectiveContractPrice(null)))
+                   / DaysPerYear;
         }
 
         /// <summary>dGamma/dSigma</summary>
         public double DS2dIV(double volatility)
         {
-            PricingCallSite.Count("GammaVol");
             return FromBatch(GreekIndex.GammaVol, volatility, () => GammaVolCached(volatility, EffectiveSpot(null), EffectiveContractPrice(null)));
         }
 
-        /// <summary>dTheta/dt</summary>
+        /// <summary>
+        /// dTheta/dt per CALENDAR DAY² — the pricer's (p_up - 2p_mid + p_down)/d_time² is per year²,
+        /// so it is divided by 365² to stay dimensionally consistent with the daily Theta above.
+        /// </summary>
         public double ThetaDecay(double volatility)
         {
-            PricingCallSite.Count(nameof(ThetaDecay));
-            return FromBatch(GreekIndex.ThetaDecay, volatility, () => ThetaDecayCached(volatility, EffectiveSpot(null), EffectiveContractPrice(null)));
+            return FromBatch(GreekIndex.ThetaDecay, volatility, () => ThetaDecayCached(volatility, EffectiveSpot(null), EffectiveContractPrice(null)))
+                   / (DaysPerYear * DaysPerYear);
         }
 
-        /// <summary>dVega/dt (Veta)</summary>
+        /// <summary>dVega/dt (Veta) per CALENDAR DAY (the pricer's rate is per year; see Theta above).</summary>
         public double VegaDecay(double volatility)
         {
-            PricingCallSite.Count(nameof(VegaDecay));
-            return FromBatch(GreekIndex.VegaDecay, volatility, () => VegaDecayCached(volatility, EffectiveSpot(null), EffectiveContractPrice(null)));
+            return FromBatch(GreekIndex.VegaDecay, volatility, () => VegaDecayCached(volatility, EffectiveSpot(null), EffectiveContractPrice(null))) / DaysPerYear;
         }
 
         /// <summary>dDelta/dSigma (Vanna)</summary>
@@ -426,7 +458,6 @@ namespace QuantConnect.Algorithm.CSharp.Core.Pricing
 
         public double Vanna(double volatility)
         {
-            PricingCallSite.Count(nameof(Vanna));
             return DDeltadIV(volatility);
         }
 
@@ -434,20 +465,19 @@ namespace QuantConnect.Algorithm.CSharp.Core.Pricing
         public double DIV2(double volatility) =>
             FromBatch(GreekIndex.Volga, volatility, () => VolgaCached(volatility, EffectiveSpot(null), EffectiveContractPrice(null)));
 
-        public double Volga(double volatility) =>
-            GreekViaCache(nameof(Volga), () => DIV2(volatility), volatility);
+        public double Volga(double volatility) => DIV2(volatility);
 
         // ── Misc ─────────────────────────────────────────────────────────────────
 
-        public double Rho() => 0; // not yet implemented in Julia server
+        public double Rho() => 0; // not implemented by the pricing engine
 
         /// <summary>Theoretical option price at a given IV.</summary>
         public double NPV(double iv, decimal? s = null) =>
-            JuliaPrice(iv, EffectiveSpot(s), EffectiveContractPrice(null));
+            PricerPrice(iv, EffectiveSpot(s), EffectiveContractPrice(null));
 
         /// <summary>
         /// IVdS: how much IV changes per unit move in the underlying.
-        /// Approximated as a central finite difference of JuliaIV w.r.t. spot.
+        /// Approximated as a central finite difference of PricerIV w.r.t. spot.
         /// </summary>
         public double IVdS(double volatility)
         {
@@ -456,8 +486,8 @@ namespace QuantConnect.Algorithm.CSharp.Core.Pricing
             double  dS   = (double)s0 * 0.01;
             if (dS == 0) return 0;
 
-            double ivPlus  = JuliaIV(p0, s0 + (decimal)dS);
-            double ivMinus = JuliaIV(p0, s0 - (decimal)dS);
+            double ivPlus  = PricerIV(p0, s0 + (decimal)dS);
+            double ivMinus = PricerIV(p0, s0 - (decimal)dS);
             return (ivPlus - ivMinus) / (2 * dS);
         }
 

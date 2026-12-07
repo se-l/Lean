@@ -19,23 +19,17 @@ namespace QuantConnect.Algorithm.CSharp.Core.Pricing
     }
 
     /// <summary>
-    /// Process-wide admission control for the ZMQ pricer.
+    /// Process-wide admission control for the in-process Rust pricing pool.
     ///
-    /// It bounds requests IN FLIGHT, not tasks. One task may offer as many requests as it likes —
-    /// the budget is the only thing keeping the total at the pricer's worker count. That is what
-    /// keeps the Julia-side queue shallow, so a request arriving during a batch waits ~one solve
-    /// instead of `queue_depth / workers` solves.
+    /// It bounds calls IN FLIGHT, not tasks. One task may offer as many calls as it likes —
+    /// the budget is the only thing keeping the total at the pool's worker count. That keeps
+    /// the queue shallow, so a call arriving during a batch waits ~one solve instead of
+    /// `queue_depth / workers` solves. Owner-thread calls run directly and bypass the budget;
+    /// background calls acquire a lease before they are queued.
     ///
-    /// Capacity: <see cref="DefaultCapacity"/> is this machine's CPU count, which equals the
-    /// pricer's `julia -t auto` worker count when both run on the same host. Set
-    /// <c>PricerConcurrency</c> explicitly when the pricer is a container with its own -t, or on
-    /// another host. Measured on the dev container (32 threads, IV, closed loop):
-    /// <code>
-    ///   W:    4     8     16    32    48    64
-    ///   /s:   216   374   603   892   1265  1434      (p50 flat ~14 ms through W=32)
-    /// </code>
-    /// Underfeeding is the expensive mistake — a cap of 5 idles ~27 of 32 workers. Overfeeding
-    /// only adds queue depth; past ~64 the single-socket client, not the pricer, is the ceiling.
+    /// Capacity: <see cref="DefaultCapacity"/> is this machine's CPU count.
+    /// <see cref="RustPricingPool"/> creates exactly `Capacity` worker threads, so set
+    /// <c>PricerConcurrency</c> deliberately when sharing a host with other CPU-heavy work.
     ///
     /// Priority is recorded per class and emitted as a metric, but admission is FIFO while every
     /// caller passes <see cref="PricerPriority.Normal"/>. When priorities become real, the waiter
@@ -45,13 +39,13 @@ namespace QuantConnect.Algorithm.CSharp.Core.Pricing
     {
         private const int PriorityCount = 3;
 
-        /// <summary>See the type remarks: the pricer's worker count, approximated by CPUs here.</summary>
+        /// <summary>See the type remarks: the pool's worker count, approximated by CPUs here.</summary>
         public static int DefaultCapacity => Math.Max(1, Environment.ProcessorCount);
 
         /// <summary>
         /// Sink for the budget's gauges, wired once by the algorithm
         /// (<c>PricerBudget.MetricsSink = OpenTelemetryLogHandler.Metric</c>). Kept as a delegate —
-        /// same pattern as <see cref="JuliaPricingClient.Logger"/> — so this type has no dependency
+        /// same pattern as <see cref="RustPricingPool.Logger"/> — so this type has no dependency
         /// on the logging assembly and stays unit-testable.
         /// </summary>
         public static Action<string, double, KeyValuePair<string, object>[]> MetricsSink;

@@ -178,8 +178,9 @@ namespace QuantConnect.Lean.DataSource.R2
             }
 
             Log.Trace($"R2IcebergDataFeed: {config.Symbol} {config.Resolution} {config.Type.Name} " +
-                      $"-> {table.Name} as ticker {ticker} [resolve {resolveMs} ms, " +
-                      $"total {subscribeWatch.ElapsedMilliseconds} ms]");
+                      $"-> {table.Name} as ticker {ticker} " +
+                      $"[{request.StartTimeUtc:yyyy-MM-dd HH:mm}..{request.EndTimeUtc:yyyy-MM-dd HH:mm}Z, " +
+                      $"resolve {resolveMs} ms, total {subscribeWatch.ElapsedMilliseconds} ms]");
 
                  var enumerator = GetEnumerator(request, table.Name,
                 day => Read(config.Symbol, ticker, table, day)).GetEnumerator();
@@ -248,50 +249,65 @@ namespace QuantConnect.Lean.DataSource.R2
             var firstReadWatch = System.Diagnostics.Stopwatch.StartNew();
             var firstReadLogged = false;
 
-            for (var day = startEt.Date; day <= endEt.Date; day = day.AddDays(1))
+            // Register with the catalog's session floor for the life of this enumerator. The floor is
+            // the OLDEST day any live enumerator is working on, never the day one of them has read
+            // ahead to: a contract with no quotes today scans forward to its next session, and if
+            // that raised the floor the session actually being replayed would become evictable.
+            var replay = R2LocalCatalog.Shared.BeginReplay();
+            try
             {
-                // Weekends carry no sessions; the loader does no discovery for them either.
-                if (day.DayOfWeek == DayOfWeek.Saturday || day.DayOfWeek == DayOfWeek.Sunday)
+                for (var day = startEt.Date; day <= endEt.Date; day = day.AddDays(1))
                 {
-                    continue;
-                }
-
-                var stream = readSession(day);
-                using (var enumerator = stream.GetEnumerator())
-                {
-                    while (true)
+                    // Weekends carry no sessions; the loader does no discovery for them either.
+                    if (day.DayOfWeek == DayOfWeek.Saturday || day.DayOfWeek == DayOfWeek.Sunday)
                     {
-                        BaseData point;
-                        try
+                        continue;
+                    }
+
+                    R2LocalCatalog.Shared.AdvanceReplay(replay, day);
+
+                    var stream = readSession(day);
+                    using (var enumerator = stream.GetEnumerator())
+                    {
+                        while (true)
                         {
-                            if (!enumerator.MoveNext())
+                            BaseData point;
+                            try
                             {
+                                if (!enumerator.MoveNext())
+                                {
+                                    break;
+                                }
+                                point = enumerator.Current;
+                            }
+                            catch (Exception exception)
+                            {
+                                Log.Error($"R2IcebergDataFeed: read failed for {config.Symbol.Value} {day:yyyy-MM-dd} " +
+                                          $"({source}) — session skipped: {exception.Message}");
                                 break;
                             }
-                            point = enumerator.Current;
-                        }
-                        catch (Exception exception)
-                        {
-                            Log.Error($"R2IcebergDataFeed: read failed for {config.Symbol.Value} {day:yyyy-MM-dd} " +
-                                      $"({source}) — session skipped: {exception.Message}");
-                            break;
-                        }
 
-                        if (point.Time < startEt || point.Time > endEt)
-                        {
-                            continue;
-                        }
+                            if (point.Time < startEt || point.Time > endEt)
+                            {
+                                continue;
+                            }
 
-                        if (!firstReadLogged)
-                        {
-                            firstReadLogged = true;
-                            Log.Trace($"R2IcebergDataFeed: {config.Symbol} {source} first point after " +
-                                      $"{firstReadWatch.ElapsedMilliseconds} ms ({day:yyyy-MM-dd})");
-                        }
+                            if (!firstReadLogged)
+                            {
+                                firstReadLogged = true;
+                                Log.Trace($"R2IcebergDataFeed: {config.Symbol} {source} first point after " +
+                                          $"{firstReadWatch.ElapsedMilliseconds} ms ({day:yyyy-MM-dd}, " +
+                                          $"scan from {startEt:yyyy-MM-dd})");
+                            }
 
-                        yield return point;
+                            yield return point;
+                        }
                     }
                 }
+            }
+            finally
+            {
+                R2LocalCatalog.Shared.EndReplay(replay);
             }
         }
 

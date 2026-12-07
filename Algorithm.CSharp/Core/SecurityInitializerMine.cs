@@ -72,8 +72,16 @@ namespace QuantConnect.Algorithm.CSharp.Core
                 // with vega from the contract's previous-day quote (OptionContractWrap, cached once per
                 // contract per day).
                 _algo.SeedDailyTradeBars.Remove(security.Symbol);
-                security.SetFillModel(FillModelVega.FromConfig(_algo));
-                _algo.Log($"SecurityInitializer.Initialize FillModelVega: {symbol}.");
+                if (string.Equals(_algo.Cfg.FillModelMode, "theta-test", StringComparison.OrdinalIgnoreCase))
+                {
+                    security.SetFillModel(FillModelThetaTest.FromConfig(_algo));
+                    _algo.Log($"SecurityInitializer.Initialize FillModelThetaTest: {symbol}.");
+                }
+                else
+                {
+                    security.SetFillModel(FillModelVega.FromConfig(_algo));
+                    _algo.Log($"SecurityInitializer.Initialize FillModelVega: {symbol}.");
+                }
             }
             else if(!_algo.LiveMode)
             {
@@ -137,12 +145,15 @@ namespace QuantConnect.Algorithm.CSharp.Core
                 _algo.GammaScalpers[symbol] = new(_algo, equity);
 
                 // Refactor - turn percentages over to some config.
-                _algo.UnderlyingMovedX[(symbol, 0.001m)] = new(equity, 0.001m);
-                _algo.UnderlyingMovedX[(symbol, 0.002m)] = new(equity, 0.002m);
-                _algo.UnderlyingMovedX[(symbol, 0.005m)] = new(equity, 0.005m);
-                _algo.RegisterIndicator(symbol, _algo.UnderlyingMovedX[(symbol, 0.001m)], _algo.TradeBarConsolidators[symbol], (IBaseData b) => ((TradeBar)b)?.Close ?? 0);
-                _algo.RegisterIndicator(symbol, _algo.UnderlyingMovedX[(symbol, 0.002m)], _algo.TradeBarConsolidators[symbol], (IBaseData b) => ((TradeBar)b)?.Close ?? 0);
-                _algo.RegisterIndicator(symbol, _algo.UnderlyingMovedX[(symbol, 0.005m)], _algo.TradeBarConsolidators[symbol], (IBaseData b) => ((TradeBar)b)?.Close ?? 0);
+                // Move rates the theta profile can request via UnderlyingMovedX2RequestTargetPortfolio.
+                // A rate that is not registered here throws KeyNotFoundException during InitializeAlgo
+                // (`UnderlyingMovedX[(equity.Symbol, rate)]`), so keep this list in step with the config.
+                foreach (var r in new[] { 0.001m, 0.002m, 0.005m, 0.04m, 0.05m })
+                {
+                    _algo.UnderlyingMovedX[(symbol, r)] = new(equity, r);
+                    _algo.RegisterIndicator(symbol, _algo.UnderlyingMovedX[(symbol, r)],
+                        _algo.TradeBarConsolidators[symbol], (IBaseData b) => ((TradeBar)b)?.Close ?? 0);
+                }
 
                 //_algo.ConsecutiveTicksTrend[symbol] = new(equity);
                 //_algo.RegisterIndicator(symbol, _algo.ConsecutiveTicksTrend[symbol], _algo.QuoteBarConsolidators[symbol], (IBaseData b) => (((QuoteBar)b).Bid.Close + ((QuoteBar)b).Ask.Close) / 2);

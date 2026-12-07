@@ -128,7 +128,7 @@ namespace QuantConnect.Algorithm.CSharp.Core.RealityModeling
                 if (asset is Option option)
                 {
                     var wrap = OptionContractWrap.E(_algo, option, _algo.Time.Date);
-                    var iv = _algo.MidIV(asset.Symbol);
+                    var iv = _algo.MidIVSsviRisk(asset.Symbol);
                     vega = wrap.Vega(iv);
                     if (!double.IsFinite(vega))
                     {

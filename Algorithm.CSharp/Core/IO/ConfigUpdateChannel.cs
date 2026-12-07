@@ -56,6 +56,8 @@ namespace QuantConnect.Algorithm.CSharp.Core.IO
         private const string QueuePrefix = "lean.config.update.";
         private const string BindingPrefix = "config.";
         private const string BroadcastBindingKey = "config.all";
+        private const string StateRequestPrefix = "config.state.request.";
+        private const string StateSnapshotPrefix = "config.state.snapshot.";
         private const int MaxQueuedMessages = 256;
 
         private static readonly JsonSerializerOptions ChannelJsonOptions = new()
@@ -69,30 +71,52 @@ namespace QuantConnect.Algorithm.CSharp.Core.IO
 
         private readonly Foundations _algo;
         private readonly ConcurrentQueue<PendingUpdate> _pending = new();
+        private readonly ConcurrentDictionary<string, byte> _liveKeys =
+            new(StringComparer.OrdinalIgnoreCase);
+        private readonly object _cfgLock = new();
+        private readonly object _channelGate = new();
         private readonly string _instanceId;
+        private readonly string _instanceIdRaw;
         private readonly string _queueName;
+        private readonly AlgoConfig _algoCfg;
+        private readonly string _foundationsJson;
+        private readonly string _algoJson;
+        private readonly string _runId;
         private IConnection _connection;
         private IChannel _channel;
 
         private readonly struct PendingUpdate
         {
-            public PendingUpdate(JsonDocument document, string replyTo, string routingKey)
+            public PendingUpdate(JsonDocument document, string replyTo, string routingKey, string correlationId)
             {
                 Document = document;
                 ReplyTo = replyTo;
                 RoutingKey = routingKey;
+                CorrelationId = correlationId;
             }
 
             public JsonDocument Document { get; }
             public string ReplyTo { get; }
             public string RoutingKey { get; }
+            public string CorrelationId { get; }
         }
 
-        public ConfigUpdateChannel(Foundations algo, string instanceId)
+        public ConfigUpdateChannel(
+            Foundations algo,
+            string instanceId,
+            AlgoConfig algoCfg = null,
+            string foundationsJson = null,
+            string algoJson = null,
+            string runId = null)
         {
             _algo = algo ?? throw new ArgumentNullException(nameof(algo));
             _instanceId = NormalizeInstanceId(instanceId);
+            _instanceIdRaw = string.IsNullOrWhiteSpace(instanceId) ? _instanceId : instanceId.Trim();
             _queueName = QueuePrefix + _instanceId;
+            _algoCfg = algoCfg;
+            _foundationsJson = foundationsJson;
+            _algoJson = algoJson;
+            _runId = runId;
         }
 
         /// <summary>
@@ -206,14 +230,19 @@ namespace QuantConnect.Algorithm.CSharp.Core.IO
                 await _channel.QueueDeclareAsync(_queueName, durable: true, exclusive: false, autoDelete: false);
                 await _channel.QueueBindAsync(_queueName, ExchangeIn, BroadcastBindingKey);
                 await _channel.QueueBindAsync(_queueName, ExchangeIn, BindingPrefix + _instanceId);
+                await _channel.QueueBindAsync(_queueName, ExchangeIn, StateRequestPrefix + _instanceId);
 
                 var consumer = new AsyncEventingBasicConsumer(_channel);
                 consumer.ReceivedAsync += OnReceivedAsync;
                 await _channel.BasicConsumeAsync(_queueName, autoAck: false, consumer);
 
                 _algo.Log($"{_algo.Time} ConfigUpdateChannel: listening on {ExchangeIn}/" +
-                          $"[{BroadcastBindingKey}, {BindingPrefix}{_instanceId}] " +
+                          $"[{BroadcastBindingKey}, {BindingPrefix}{_instanceId}, {StateRequestPrefix}{_instanceId}] " +
                           $"(queue {_queueName}, vhost {virtualHost}).");
+
+                // Initial state for a dashboard that is already listening. A dashboard that
+                // starts later asks for a snapshot with config.state.request.<id>.
+                PublishState(null);
             }
             catch (Exception error)
             {
@@ -225,6 +254,36 @@ namespace QuantConnect.Algorithm.CSharp.Core.IO
         private Task OnReceivedAsync(object sender, BasicDeliverEventArgs args)
         {
             var body = Encoding.UTF8.GetString(args.Body.Span);
+
+            // State requests are control messages, not config deltas: handle them on the AMQP
+            // thread, publish a snapshot, and never enqueue them for ApplyPending.
+            if (args.RoutingKey.StartsWith(StateRequestPrefix, StringComparison.Ordinal))
+            {
+                string requestId = null;
+                try
+                {
+                    using var request = JsonDocument.Parse(body);
+                    if (request.RootElement.ValueKind == JsonValueKind.Object &&
+                        request.RootElement.TryGetProperty("request_id", out var id) &&
+                        id.ValueKind == JsonValueKind.String)
+                    {
+                        requestId = id.GetString();
+                    }
+                }
+                catch (Exception error)
+                {
+                    _algo.Error($"{_algo.Time} ConfigUpdateChannel: bad state request on " +
+                                $"{args.RoutingKey}: {error.Message}");
+                }
+
+                lock (_channelGate)
+                {
+                    _ = _channel.BasicAckAsync(args.DeliveryTag, multiple: false);
+                }
+                PublishState(requestId);
+                return Task.CompletedTask;
+            }
+
             JsonDocument document = null;
             try
             {
@@ -242,7 +301,11 @@ namespace QuantConnect.Algorithm.CSharp.Core.IO
                 }
                 else
                 {
-                    _pending.Enqueue(new PendingUpdate(document, args.BasicProperties?.ReplyTo, args.RoutingKey));
+                    _pending.Enqueue(new PendingUpdate(
+                        document,
+                        args.BasicProperties?.ReplyTo,
+                        args.RoutingKey,
+                        args.BasicProperties?.CorrelationId));
                     document = null; // ownership passed to the algorithm thread
                 }
             }
@@ -252,11 +315,17 @@ namespace QuantConnect.Algorithm.CSharp.Core.IO
                             $"{error.Message}; body={Truncate(body)}");
                 document?.Dispose();
                 // A malformed message will never parse: dead-letter it rather than redelivering.
-                _ = _channel.BasicNackAsync(args.DeliveryTag, multiple: false, requeue: false);
+                lock (_channelGate)
+                {
+                    _ = _channel.BasicNackAsync(args.DeliveryTag, multiple: false, requeue: false);
+                }
                 return Task.CompletedTask;
             }
 
-            _ = _channel.BasicAckAsync(args.DeliveryTag, multiple: false);
+            lock (_channelGate)
+            {
+                _ = _channel.BasicAckAsync(args.DeliveryTag, multiple: false);
+            }
             return Task.CompletedTask;
         }
 
@@ -273,7 +342,12 @@ namespace QuantConnect.Algorithm.CSharp.Core.IO
                 {
                     try
                     {
-                        applied += Apply(update);
+                        // Cfg is written on the algorithm thread; the same lock is taken by
+                        // PublishState so a state request cannot observe a half-applied batch.
+                        lock (_cfgLock)
+                        {
+                            applied += Apply(update);
+                        }
                     }
                     catch (Exception error)
                     {
@@ -282,7 +356,8 @@ namespace QuantConnect.Algorithm.CSharp.Core.IO
                         _algo.Error($"{_algo.Time} ConfigUpdateChannel: failed to apply {update.RoutingKey}: {error}");
                         try
                         {
-                            PublishOutcome(update.ReplyTo, false, Array.Empty<string>(), new[] { error.Message });
+                            PublishOutcome(update.ReplyTo, update.CorrelationId, false,
+                                Array.Empty<string>(), new[] { error.Message });
                         }
                         catch
                         {
@@ -291,6 +366,12 @@ namespace QuantConnect.Algorithm.CSharp.Core.IO
                     }
                 }
             }
+
+            if (applied > 0)
+            {
+                PublishState(null);
+            }
+
             return applied;
         }
 
@@ -302,7 +383,14 @@ namespace QuantConnect.Algorithm.CSharp.Core.IO
 
             foreach (var entry in update.Document.RootElement.EnumerateObject())
             {
+                // Cfg is the merged FoundationsConfig (file + env + CfgAlgo). Fall back to
+                // CfgAlgo for its own properties (EarningsEntryStartTime is read per cycle;
+                // the rest are startup-only but still settable for symmetry).
                 var resolved = Resolve(config, entry.Name);
+                if (resolved == null && _algoCfg != null)
+                {
+                    resolved = Resolve(_algoCfg, entry.Name);
+                }
                 if (resolved == null)
                 {
                     errors.Add($"{entry.Name}: no such setting");
@@ -348,7 +436,7 @@ namespace QuantConnect.Algorithm.CSharp.Core.IO
             {
                 _algo.Error($"{_algo.Time} ConfigUpdateChannel: rejected batch, nothing applied — " +
                             $"{string.Join("; ", errors)}");
-                PublishOutcome(update.ReplyTo, false, Array.Empty<string>(), errors);
+                PublishOutcome(update.ReplyTo, update.CorrelationId, false, Array.Empty<string>(), errors);
                 return 0;
             }
 
@@ -368,6 +456,12 @@ namespace QuantConnect.Algorithm.CSharp.Core.IO
             var appliedKeys = changes.Where(c => failed.All(f => !f.StartsWith(c.Key + ":", StringComparison.Ordinal)))
                                      .Select(c => c.Key)
                                      .ToList();
+
+            foreach (var key in appliedKeys)
+            {
+                _liveKeys[key] = 0;
+            }
+
             var summary = string.Join(", ", changes.Select(c => $"{c.Key}={Format(c.Value)} (was {Format(c.Old)})"));
 
             if (failed.Count == 0)
@@ -380,11 +474,12 @@ namespace QuantConnect.Algorithm.CSharp.Core.IO
                             $"{summary}; errors: {string.Join("; ", failed)}");
             }
 
-            PublishOutcome(update.ReplyTo, failed.Count == 0, appliedKeys, failed);
+            PublishOutcome(update.ReplyTo, update.CorrelationId, failed.Count == 0, appliedKeys, failed);
             return appliedKeys.Count;
         }
 
-        private void PublishOutcome(string replyTo, bool ok, IReadOnlyCollection<string> applied, IReadOnlyCollection<string> rejected)
+        private void PublishOutcome(string replyTo, string correlationId, bool ok,
+                                    IReadOnlyCollection<string> applied, IReadOnlyCollection<string> rejected)
         {
             if (string.IsNullOrEmpty(replyTo) || _channel == null)
             {
@@ -393,12 +488,73 @@ namespace QuantConnect.Algorithm.CSharp.Core.IO
 
             try
             {
-                var payload = JsonSerializer.Serialize(new { ok, applied, rejected });
-                _ = _channel.BasicPublishAsync(ExchangeOut, replyTo, Encoding.UTF8.GetBytes(payload));
+                var payload = JsonSerializer.Serialize(new
+                {
+                    kind = "update",
+                    instance_id = _instanceId,
+                    correlation_id = correlationId,
+                    ok,
+                    applied,
+                    rejected
+                });
+                lock (_channelGate)
+                {
+                    _ = _channel.BasicPublishAsync(ExchangeOut, replyTo, Encoding.UTF8.GetBytes(payload));
+                }
             }
             catch (Exception error)
             {
                 _algo.Error($"{_algo.Time} ConfigUpdateChannel: could not publish outcome to {replyTo}: {error.Message}");
+            }
+        }
+
+        /// <summary>
+        /// Publishes the effective config snapshot. Called on connect, after an applied batch,
+        /// and on a <c>config.state.request.&lt;id&gt;</c> message. The build is taken under the
+        /// same lock as <see cref="Apply"/> so the snapshot cannot see a half-applied batch.
+        /// </summary>
+        private void PublishState(string requestId)
+        {
+            if (_channel == null)
+            {
+                return;
+            }
+
+            string payload;
+            try
+            {
+                lock (_cfgLock)
+                {
+                    payload = SteerState.Build(
+                        _algo.Cfg,
+                        _algoCfg,
+                        _algo.LiveMode,
+                        _foundationsJson,
+                        _algoJson,
+                        _instanceId,
+                        _instanceIdRaw,
+                        _runId,
+                        requestId,
+                        _liveKeys.Keys);
+                }
+            }
+            catch (Exception error)
+            {
+                _algo.Error($"{_algo.Time} ConfigUpdateChannel: could not build state: {error}");
+                return;
+            }
+
+            try
+            {
+                var body = Encoding.UTF8.GetBytes(payload);
+                lock (_channelGate)
+                {
+                    _ = _channel.BasicPublishAsync(ExchangeIn, StateSnapshotPrefix + _instanceId, body);
+                }
+            }
+            catch (Exception error)
+            {
+                _algo.Error($"{_algo.Time} ConfigUpdateChannel: could not publish state: {error.Message}");
             }
         }
 
@@ -569,7 +725,9 @@ namespace QuantConnect.Algorithm.CSharp.Core.IO
                     }
                 }
 
-                if (target.IsArray || (target.IsGenericType && target.GetGenericTypeDefinition() == typeof(List<>)))
+                var isList = target.IsGenericType && target.GetGenericTypeDefinition() == typeof(List<>);
+                var isSet = target.IsGenericType && target.GetGenericTypeDefinition() == typeof(HashSet<>);
+                if (target.IsArray || isList || isSet)
                 {
                     if (element.ValueKind != JsonValueKind.Array)
                     {
@@ -591,6 +749,16 @@ namespace QuantConnect.Algorithm.CSharp.Core.IO
                         var array = Array.CreateInstance(elementType, list.Count);
                         list.CopyTo(array, 0);
                         value = array;
+                    }
+                    else if (isSet)
+                    {
+                        var set = Activator.CreateInstance(target);
+                        var add = target.GetMethod("Add");
+                        foreach (var item in list)
+                        {
+                            add.Invoke(set, new[] { item });
+                        }
+                        value = set;
                     }
                     else
                     {

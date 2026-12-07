@@ -180,6 +180,32 @@ namespace QuantConnect.Scheduling
         }
 
         /// <summary>
+        /// Specifies an event should fire at the market open - <paramref name="minutesBeforeOpen"/>
+        /// </summary>
+        /// <param name="symbol">The symbol whose market open we want an event for</param>
+        /// <param name="minutesBeforeOpen">The minutes before market open that the event should fire</param>
+        /// <param name="extendedMarketOpen">True to use extended market open, false to use regular market open</param>
+        /// <returns>A time rule that fires the specified number of minutes before the symbol's market open</returns>
+        public ITimeRule BeforeMarketOpen(Symbol symbol, double minutesBeforeOpen = 0, bool extendedMarketOpen = false)
+        {
+            var type = extendedMarketOpen ? "ExtendedMarketOpen" : "MarketOpen";
+            var name = Invariant($"{symbol}: {minutesBeforeOpen:0.##} min before {type}");
+            var exchangeHours = GetSecurityExchangeHours(symbol);
+
+            var timeBeforeOpen = TimeSpan.FromMinutes(minutesBeforeOpen);
+            Func<IEnumerable<DateTime>, IEnumerable<DateTime>> applicator = dates =>
+                from date in dates
+                let marketOpen = exchangeHours.GetNextMarketOpen(date, extendedMarketOpen)
+                // make sure the market open is of this date
+                where exchangeHours.IsDateOpen(date) && marketOpen.Date == date.Date
+                let localEventTime = marketOpen - timeBeforeOpen
+                let utcEventTime = localEventTime.ConvertToUtc(exchangeHours.TimeZone)
+                select utcEventTime;
+
+            return new FuncTimeRule(name, applicator);
+        }
+
+        /// <summary>
         /// Specifies an event should fire at the market close +- <paramref name="minutesBeforeClose"/>
         /// </summary>
         /// <param name="symbol">The symbol whose market close we want an event for</param>
