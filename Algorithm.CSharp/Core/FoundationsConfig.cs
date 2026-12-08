@@ -341,6 +341,16 @@ namespace QuantConnect.Algorithm.CSharp.Core
         /// The pre-earnings vega-capture profile is unaffected.
         /// </summary>
         public bool ThetaProfileEnabled { get; set; }
+
+        /// <summary>
+        /// Underlyings forced onto the theta-capture profile even when the post-release window says
+        /// otherwise (e.g. the earnings calendar has no usable row for the name). Explicit per-name
+        /// lever for SIT/paper runs of the theta path; the profile sent on the wire is still
+        /// <c>ProfilePb.ThetaCapture</c>, so Mind runs <c>ThetaCondorMILP</c>.
+        /// Env: <c>ThetaProfileForce=CRWD,AMAT</c>.
+        /// </summary>
+        public HashSet<string> ThetaProfileForce { get; set; } = new();
+
         public Dictionary<string, List<int>> RequestTargetPortfolioOnMinAfterOpen { get; set; }
         public Dictionary<string, decimal> UnderlyingMovedX2RequestTargetPortfolio { get; set; }
         public Dictionary<string, decimal> UnderlyingMovedX2CheckDeltaRiskExceedingBand { get; set; }

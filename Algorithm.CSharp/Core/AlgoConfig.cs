@@ -1,5 +1,6 @@
 using Fasterflect;
 using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
 using System;
 using System.Collections.Generic;
 using System.Linq;
@@ -56,6 +57,30 @@ namespace QuantConnect.Algorithm.CSharp.Core
                             convertedValue = JsonConvert.DeserializeObject(jsonString, attr.PropertyType);
                         }
                         attr.SetValue(this, convertedValue);
+                    }
+                    else if (envValue.TrimStart().StartsWith("{", StringComparison.Ordinal))
+                    {
+                        // Per-name map form applied to a scalar property, e.g. BufferIntraSpreadQuotes={"_":false}
+                        // or {"CRWD":true,"_":false}. FoundationsConfig.json uses that shape for many options;
+                        // accept it here instead of failing Convert.ChangeType on the braces. The current
+                        // ticker wins over CfgDefault, matching how the config lookups resolve a name.
+                        var map = JsonConvert.DeserializeObject<Dictionary<string, JToken>>(envValue);
+                        if (map == null || map.Count == 0)
+                        {
+                            throw new FormatException($"{attr.Name}: expected a non-empty JSON object, got '{envValue}'");
+                        }
+
+                        var tickers = (GetType().GetProperty("Ticker")?.GetValue(this) as IEnumerable<string>)?.ToList();
+                        string key = tickers?.FirstOrDefault(map.ContainsKey);
+                        key ??= map.ContainsKey(CfgDefault) ? CfgDefault : (map.Count == 1 ? map.Keys.First() : null);
+                        if (key == null)
+                        {
+                            throw new FormatException($"{attr.Name}: no '{CfgDefault}' entry and no matching Ticker key in '{envValue}'");
+                        }
+
+                        var convertedValue = map[key].ToObject(attr.PropertyType);
+                        attr.SetValue(this, convertedValue);
+                        Log.Trace($"AlgoConfig.OverrideWithEnvironmentVariables Scalar map: {attr.Name}: {envValue} -> {convertedValue} (key {key})");
                     }
                     else
                     {

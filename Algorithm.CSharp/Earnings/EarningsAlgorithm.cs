@@ -51,6 +51,16 @@ namespace QuantConnect.Algorithm.CSharp.Earnings
         private bool ExecuteScheduledTargetPortfolioFetch = true;
 
         /// <summary>
+        /// Minimum spacing between automatic recovery requests for the same underlying. An empty
+        /// answer must not turn the restart watchdog into a request loop; this is the same 5 min
+        /// the empty last-transmission path already waits.
+        /// </summary>
+        private static readonly TimeSpan TargetPortfolioRecoveryInterval = TimeSpan.FromMinutes(5);
+
+        /// <summary>Last automatic recovery request per underlying (algorithm time).</summary>
+        private readonly Dictionary<Symbol, DateTime> _lastTargetPortfolioRecoveryRequest = new();
+
+        /// <summary>
         /// Run identity for telemetry. Shape: <utc trigger stamp>-<container>-<underlyings>-<start>-<hex>./// <summary>
         /// Telemetry run id: `yyyyMMdd-HHmmss` (UTC trigger time) - underlyings - start date - 6 hex.
         /// The stamp leads so a descending sort puts the most recent run on top; the hash keeps two
@@ -139,6 +149,13 @@ namespace QuantConnect.Algorithm.CSharp.Earnings
             
             Schedule.On("SetTargetHoldingsFromTargetPortfolios", DateRules.EveryDay(symbolSubscribed), TimeRules.AfterMarketOpen(symbolSubscribed, minutesAfterOpen: 4), SetTargetHoldingsFromTargetPortfolios);
             Schedule.On("SetPricingStrategies", DateRules.EveryDay(symbolSubscribed), TimeRules.Every(TimeSpan.FromMinutes(1)), SetPricingStrategies);
+            // Restart recovery: a daily schedule does not replay a time that has already passed, and
+            // the surface stream can still be empty at the start+2min fetch. Re-check every minute so
+            // a process started after the SOD request time asks for a book as soon as a surface exists.
+            if (LiveMode)
+            {
+                Schedule.On("EnsureTargetPortfolioRequested", DateRules.EveryDay(symbolSubscribed), TimeRules.Every(TimeSpan.FromMinutes(1)), EnsureTargetPortfolioRequested);
+            }
             Schedule.On("LogDifferenceTargetHoldingsOrderTickets", DateRules.EveryDay(symbolSubscribed), TimeRules.Every(TimeSpan.FromMinutes(5)), LogDifferenceTargetHoldingsOrderTickets);
             // Schedule.On("FetchTargetPortfolios", DateRules.EveryDay(symbolSubscribed), TimeRules.Every(TimeSpan.FromMinutes(15)), FetchTargetPortfolios); // Only runs if marketRegime is matching. refactor
             Schedule.On("FetchPfRiskScenarios", DateRules.EveryDay(symbolSubscribed), TimeRules.Every(TimeSpan.FromMinutes(15)), FetchPfRiskScenarios); // Only runs if marketRegime is matching. refactor
@@ -181,8 +198,7 @@ namespace QuantConnect.Algorithm.CSharp.Earnings
                 // Schedules Events only if a earnings release is in preparation
                 var releaseDate = NextReleaseDate(equity.Symbol, StartDate);
                 
-                List<int> mins = Cfg.RequestTargetPortfolioOnMinAfterOpen.TryGetValue(equity.Symbol, out mins) ? mins : Cfg.RequestTargetPortfolioOnMinAfterOpen[CfgDefault];
-                foreach (int m in mins)
+                foreach (int m in TargetPortfolioRequestMinutes(equity.Symbol))
                 {
                     Schedule.On($"FetchTargetPortfolios {m}", DateRules.EveryDay(symbolSubscribed), TimeRules.AfterMarketOpen(symbolSubscribed, minutesAfterOpen: m), FetchTargetPortfolios);
                 }
@@ -1682,6 +1698,74 @@ namespace QuantConnect.Algorithm.CSharp.Earnings
             ExecuteScheduledTargetPortfolioFetch = false;
 
             Cfg.Ticker.DoForEach(s => RequestTargetPortfolios(Securities[s].Symbol, scheduled: true));
+        }
+
+        /// <summary>
+        /// The minutes after the session open at which target-portfolio requests are scheduled.
+        /// The earliest one is the SOD request; the restart watchdog is gated on it.
+        /// </summary>
+        private List<int> TargetPortfolioRequestMinutes(Symbol underlying) =>
+            Cfg.RequestTargetPortfolioOnMinAfterOpen.TryGetValue(underlying, out List<int> mins)
+                ? mins
+                : Cfg.RequestTargetPortfolioOnMinAfterOpen[CfgDefault];
+
+        /// <summary>
+        /// Restart recovery for the target portfolio. Lean does not replay a daily event whose time
+        /// has already passed, so a process started after the SOD request time would otherwise run
+        /// without a book — and therefore without orders — until the next scheduled fetch. Runs
+        /// every minute and asks Mind for a book once all three conditions hold: none is present for
+        /// the underlying, the SOD request time is behind us, and the execution surface is here
+        /// (Mind prices the request off it). The request is FORCED, like the mid-day restart call in
+        /// <see cref="AfterInitializeAlgo"/>: the ordinary gates (regime set, entry-start time) are
+        /// exactly what has just failed to produce a book. At most one request in flight, and at
+        /// most one attempt per <see cref="TargetPortfolioRecoveryInterval"/> per underlying.
+        /// </summary>
+        private void EnsureTargetPortfolioRequested()
+        {
+            if (IsWarmingUp || !IsMyMarketOpen(symbolSubscribed)) return;
+
+            foreach (string tickerStr in Cfg.Ticker.Where(t => !string.IsNullOrWhiteSpace(t)))
+            {
+                Equity equity = Securities[tickerStr] as Equity;
+                if (equity == null) continue;
+                Symbol underlying = equity.Symbol;
+
+                if (TargetPortfolios.TryGetValue(underlying, out List<TargetPortfolioPb> book) && book.Count > 0)
+                {
+                    continue;
+                }
+
+                List<int> mins = TargetPortfolioRequestMinutes(underlying);
+                if (mins.Count == 0) continue;   // nothing scheduled for this name, so nothing was missed
+                int sodMinute = mins.Min();
+                // Before the SOD request the scheduled fetch is still to come; doing nothing is correct.
+                if (!IsMyMarketOpen(symbolSubscribed, TimeSpan.FromMinutes(sodMinute))) continue;
+
+                if (CurrentSurfaceParams(equity) is not { Count: > 0 })
+                {
+                    LogOncePerDay($"EnsureTargetPortfolioRequested:NoSurface:{underlying.Value}",
+                        $"{Time} EnsureTargetPortfolioRequested: {underlying} has no target portfolio and the " +
+                        $"SOD request time ({sodMinute} min after open) has passed, but the execution surface " +
+                        "is not here yet — waiting for it.");
+                    continue;
+                }
+
+                // A request already in flight will answer (or expire) on its own; a second send
+                // would be conflated away by the client.
+                if (HasPendingDecisionRequest()) return;
+
+                if (_lastTargetPortfolioRecoveryRequest.TryGetValue(underlying, out DateTime last) &&
+                    Time - last < TargetPortfolioRecoveryInterval)
+                {
+                    continue;
+                }
+
+                Log($"{Time} EnsureTargetPortfolioRequested: {underlying} has no target portfolio, the SOD " +
+                    $"request time ({sodMinute} min after open) has passed and the execution surface is " +
+                    "present — requesting one.");
+                _lastTargetPortfolioRecoveryRequest[underlying] = Time;
+                RequestTargetPortfolios(underlying, force: true);
+            }
         }
 
         private void FetchPfRiskScenarios()

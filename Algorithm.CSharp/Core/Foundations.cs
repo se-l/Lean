@@ -1587,7 +1587,7 @@ namespace QuantConnect.Algorithm.CSharp.Core
                     regimes.Add(MarketRegime.PreEarningsRelease);
                 }
             }
-            else if (IsAfterEarningsRelease(underlying))
+            else if (IsPostEarningsReleaseWindow(underlying))
             {
                 regimes.Add(MarketRegime.PostEarningsRelease);
             }
@@ -3308,12 +3308,35 @@ namespace QuantConnect.Algorithm.CSharp.Core
         }
 
         /// <summary>
-        /// True when the theta-capture profile should be used for this underlying: enabled in
-        /// config AND the name is past its release (a theta book is post-earnings carry, not an
-        /// event position). The pre-earnings vega-capture profile is the default everywhere else.
+        /// True inside the post-release window the strategy acts on: the calendar says the release
+        /// is behind us (and the next prep window has not started), or config pins the name there
+        /// for a theta-capture SIT run. The regime and the profile are both derived from this — a
+        /// forced-theta name must be <c>PostEarningsRelease</c> too, or an empty regime set makes
+        /// <c>OptionIsTradeable</c> reject the book that was just received.
+        /// </summary>
+        public bool IsPostEarningsReleaseWindow(Symbol underlying) =>
+            IsAfterEarningsRelease(underlying) ||
+            (Cfg.ThetaProfileEnabled && ThetaProfileForced(underlying));
+
+        /// <summary>
+        /// True when the theta-capture profile should be used for this underlying: the post-release
+        /// window holds and theta capture is enabled. The pre-earnings vega-capture profile is the
+        /// default everywhere else.
         /// </summary>
         public bool UseThetaProfile(Symbol underlying) =>
-            Cfg.ThetaProfileEnabled && IsAfterEarningsRelease(underlying);
+            Cfg.ThetaProfileEnabled && IsPostEarningsReleaseWindow(underlying);
+
+        private bool ThetaProfileForced(Symbol underlying)
+        {
+            if (Cfg.ThetaProfileForce == null || Cfg.ThetaProfileForce.Count == 0)
+            {
+                return false;
+            }
+            string ticker = underlying.SecurityType == SecurityType.Option
+                ? underlying.ID.Underlying.Symbol
+                : underlying.Value;
+            return Cfg.ThetaProfileForce.Contains(ticker);
+        }
 
         public bool IsReleaseDate(Symbol underlying)
         {

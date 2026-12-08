@@ -177,7 +177,7 @@
   },
   "BufferIntraSpreadRatioSpreadThreshold": 0.05,
   "BufferIntraSpreadWaitingPeriodSeconds": 15,
-  "BufferIntraSpreadQuotes": true,  // false during backtesting
+  "BufferIntraSpreadQuotes": true,  // can false during backtesting to speed up BT.
   "RequestContractsSchedulesBacktestNMaximum": -1,
   "RequestContractsSchedules": {
     "_": [
@@ -252,7 +252,7 @@
   "IvBracketFraction": 0.5,
   // "npv" exact (2 FD solves per sweep curve); "vega-shadow" = vega walk + exact confirmation on every
   // suggested update, logged every 15 min (runs / suggested / TP / FP / precision); "vega" = no confirmation.
-  "SweepPriceMode": { "_": "vega" },
+  "SweepPriceMode": { "_": "npv" },
   // Order placement fork (see IOrderPlacementStrategy): "sweep" = production, "test" = fixed spread fraction.
   "OrderPlacement": { "_": "sweep" },
   "TestPlacementBuySpreadFraction": 0.6,
