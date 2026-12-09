@@ -240,8 +240,9 @@
   // DELTA BASIS: 0-FwdRealizedVolatility; 1-HistoricalVolatility; 2-ImpliedVolatility;
   // 3-ImpliedVolatilitySSVI; 4-MvDelta (sticky + skew - the hedge target).
   "EquityHedgeMode": { "_": 4 },
-  // PRICING: 0-Agressive (pay the spread); 1-Mid; 2-Passive (one tick inside).
-  "EquityHedgePricingMode": { "_": 2 },
+  // PRICING: 0-Agressive (pay the spread); 1-Mid; 2-Passive (one tick inside);
+  // 3-MicroPrice (size-weighted mid, ratcheted toward the touch and never more passive).
+  "EquityHedgePricingMode": { "_": 3 },
   // Band shape for the delta hedge: "intercept" (20 + |Gamma|) or "gamma" (expected delta drift over
   // HedgeBandHorizonMinutes). Beta = fraction of the band the hedge lands on (1 = edge, 0.5 = half way
   // back to flat). Beta < 1 is the hysteresis that stops the next tick breaching again.

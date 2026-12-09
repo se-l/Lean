@@ -1337,6 +1337,15 @@ namespace QuantConnect.Algorithm.CSharp.Core
             return (security.AskPrice + security.BidPrice) / 2;
         }
 
+        /// <summary>
+        /// Size-weighted mid for a subscribed security: see <see cref="Statics.MicroPrice(decimal, decimal, decimal, decimal)"/>.
+        /// </summary>
+        public decimal MicroPrice(Symbol symbol)
+        {
+            var security = Securities[symbol];
+            return Statics.MicroPrice(security.BidPrice, security.AskPrice, security.BidSize, security.AskSize);
+        }
+
         public decimal KeepSreadPrice(Symbol symbol, OrderDirection direction)
         {
             var security = Securities[symbol];

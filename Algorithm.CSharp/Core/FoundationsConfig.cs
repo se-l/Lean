@@ -114,7 +114,9 @@ namespace QuantConnect.Algorithm.CSharp.Core
 
         /// <summary>
         /// PRICING for equity hedges: 0-Agressive (touch, pay the spread), 1-MidPrice, 2-Passive (one
-        /// tick inside, earn the spread). Per underlying, "_" is the default.
+        /// tick inside, earn the spread), 3-MicroPrice (size-weighted mid; starts there and only ever
+        /// ratchets toward the touch as the quote updates, never more passive). Per underlying, "_"
+        /// is the default.
         /// </summary>
         public Dictionary<string, int> EquityHedgePricingMode { get; set; }
 

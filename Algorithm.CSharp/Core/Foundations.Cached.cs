@@ -367,6 +367,10 @@ namespace QuantConnect.Algorithm.CSharp.Core
             Agressive,
             MidPrice,
             Passive,
+            // Size-weighted mid (MicroPrice). Starts there and only ever ratchets toward the touch:
+            // the resting ticket price is the high-water mark (buy) / low-water mark (sell), so a
+            // quote moving away never relaxes an order that already became more aggressive.
+            MicroPrice,
         }
 
         /// <summary>
@@ -399,7 +403,7 @@ namespace QuantConnect.Algorithm.CSharp.Core
             // LimitOrderUpdateBeforeMarketOrderConversion times, which made every chased hedge the most
             // expensive fill we do. Crossing is kept only for spreads so tight that a mid price is not
             // representable; an explicitly configured Agressive (or Mid) is never downgraded.
-            if (isTinySpread)
+            if (isTinySpread && mode != EquityHedgeMode.MicroPrice)
             {
                 mode = EquityHedgeMode.Agressive;
             }
@@ -423,11 +427,38 @@ namespace QuantConnect.Algorithm.CSharp.Core
                         // Earn the spread.
                         (EquityHedgeMode.Passive, OrderDirection.Buy) => equity.BidPrice + 0.01m,
                         (EquityHedgeMode.Passive, OrderDirection.Sell) => equity.AskPrice - 0.01m,
+
+                        // Micro price: fair-value lean inside the spread, then monotone toward the
+                        // touch. The ticket price is the ratchet, so an update only ever crosses
+                        // more of the spread, never gives back a tick it already paid.
+                        (EquityHedgeMode.MicroPrice, _) => EquityHedgeMicroPriceLimit(equity, direction, ticket),
+
                         _ => MidPrice(equity.Symbol)  // During Simulation, above is good. During real trading, high-delta options appear to be typically filled just before a small jump in the opposite direction. Bad.
                     };
                 default:
                     return 0;
             }
+        }
+
+        /// <summary>
+        /// Limit price for the micro-price hedge. Anchors on the current micro price, clamped inside
+        /// the quote, then ratchets: a buy never lowers its resting price and a sell never raises it.
+        /// Updates are therefore only ever more aggressive; a quote moving away keeps the price that
+        /// was already paid for. <paramref name="ticket"/> is null on the first submission, which is
+        /// where "starts at the micro price" comes from.
+        /// </summary>
+        private decimal EquityHedgeMicroPriceLimit(Equity equity, OrderDirection direction, OrderTicket? ticket)
+        {
+            decimal micro = MicroPrice(equity.Symbol);
+            micro = direction == OrderDirection.Buy
+                ? Math.Min(micro, equity.AskPrice)
+                : Math.Max(micro, equity.BidPrice);
+
+            if (ticket != null)
+            {
+                micro = RatchetAggressive(micro, ticket.Get(OrderField.LimitPrice), direction);
+            }
+            return micro;
         }
 
         private IEnumerable<TradeBar> GetHistoryWrap(Symbol symbol, int periods, Resolution resolution

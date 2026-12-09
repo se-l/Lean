@@ -274,6 +274,34 @@ namespace QuantConnect.Algorithm.CSharp.Core
             return (quoteBar.Ask.Close + quoteBar.Bid.Close) / 2;
         }
 
+        /// <summary>
+        /// Size-weighted mid: (bid·askSize + ask·bidSize) / (bidSize + askSize). The side with less
+        /// resting size pulls the price toward it — the standard micro-price lean. Falls back to the
+        /// plain mid when a size is missing (bar-only quotes, zero-size feeds) or the quote is
+        /// crossed/locked.
+        /// </summary>
+        public static decimal MicroPrice(decimal bid, decimal ask, decimal bidSize, decimal askSize)
+        {
+            if (bid <= 0 || ask <= 0 || ask <= bid || bidSize <= 0 || askSize <= 0)
+            {
+                return (ask + bid) / 2;
+            }
+            return (bid * askSize + ask * bidSize) / (bidSize + askSize);
+        }
+
+        /// <summary>
+        /// Monotone hedge ratchet. A buy only moves up (higher = more aggressive), a sell only moves
+        /// down. <paramref name="resting"/> is the price already in the book, or 0 for a fresh order.
+        /// </summary>
+        public static decimal RatchetAggressive(decimal price, decimal resting, OrderDirection direction)
+        {
+            if (resting <= 0)
+            {
+                return price;
+            }
+            return direction == OrderDirection.Buy ? Math.Max(price, resting) : Math.Min(price, resting);
+        }
+
         public static IEnumerable<double> RollingPearsonCorr(IEnumerable<double> x, IEnumerable<double> y, int window)
         {
             var corr = new List<double>();
@@ -666,7 +694,7 @@ namespace QuantConnect.Algorithm.CSharp.Core
             // Delta basis 0..4 (0-FwdRealizedVolatility .. 4-MvDelta), the same encoding as the global
             // EquityHedgeMode key. null = inherit the global setting.
             public byte? EquityHedgeMode;
-            // Pricing 0-Agressive / 1-Mid / 2-Passive. null = inherit the global
+            // Pricing 0-Agressive / 1-Mid / 2-Passive / 3-MicroPrice. null = inherit the global
             // EquityHedgePricingMode. The two used to share one field.
             public byte? EquityHedgePricingMode;
         }
