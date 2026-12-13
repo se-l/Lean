@@ -238,6 +238,11 @@ namespace QuantConnect.Lean.DataSource.R2
         {
             var config = request.Configuration;
 
+            // The engine applies Security.DataFilter only in SubscriptionFilterEnumerator, which
+            // FileSystemDataFeed wraps around its own streams. This feed owns its enumerators, so the
+            // security filter has to run here or Security.SetDataFilter is inert under R2.
+            _algorithm.Securities.TryGetValue(config.Symbol, out var security);
+
             // Data outside the request window must not leak (mirrors the engine's own enumerator stacks).
             var startEt = request.StartTimeUtc.ConvertFromUtc(TimeZones.NewYork);
             var endEt = request.EndTimeUtc.ConvertFromUtc(TimeZones.NewYork);
@@ -288,6 +293,13 @@ namespace QuantConnect.Lean.DataSource.R2
                             }
 
                             if (point.Time < startEt || point.Time > endEt)
+                            {
+                                continue;
+                            }
+
+                            if (security?.DataFilter != null
+                                && point.DataType != MarketDataType.Auxiliary
+                                && !security.DataFilter.Filter(security, point))
                             {
                                 continue;
                             }

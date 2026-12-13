@@ -221,6 +221,21 @@ namespace QuantConnect.Algorithm.CSharp.Core
         private long _lastOnDataTicks;
         private double _lastOnDataMs;
 
+        /// <summary>Per-equity tick telemetry: quote ticks processed against the second bars they
+        /// replace. One accepted tick is one BBO change (EquityQuoteChangeFilter).</summary>
+        private sealed class EquityTickStats
+        {
+            public long Ticks;
+            public long SecondBars;
+            public long MidChanges;
+            public long LastSecond = -1;
+            public decimal LastMid;
+            public bool HasMid;
+        }
+        private readonly Dictionary<Symbol, EquityTickStats> _equityTickStats = new();
+        private readonly Dictionary<Symbol, (decimal Bid, decimal Ask)> _equityTickBbo = new();
+        private DateTime _equityTickStatsLastLog = DateTime.MinValue;
+
         private void ReportTask(string name, double ms)
         {
             if (ms < TaskWarnMs) return;
@@ -326,7 +341,15 @@ namespace QuantConnect.Algorithm.CSharp.Core
             int subscriptions = 0;
             foreach (string ticker in ticker)
             {
-                var equity = AddEquity(ticker, resolution: resolution, Market.USA, fillForward: false, extendedMarketHours: true);
+                // Options stay on the second; the equity can run on the tick for hedge pricing.
+                // Lean keys Securities by Symbol, so this is one subscription at one resolution —
+                // adding the same equity twice (Second then Tick) does not give two feeds.
+                Resolution equityResolution = Cfg.EquityTickResolution ? Resolution.Tick : resolution;
+                var equity = AddEquity(ticker, resolution: equityResolution, Market.USA, fillForward: false, extendedMarketHours: true);
+                if (equityResolution == Resolution.Tick)
+                {
+                    Log($"{Time} InitializeAlgo: {ticker} equity on Tick (hedge path), option contracts on {resolution}.");
+                }
                 symbolSubscribed ??= equity.Symbol;
 
                 subscriptions++;
@@ -387,7 +410,9 @@ namespace QuantConnect.Algorithm.CSharp.Core
 
             // Wiring up events
             NewBidAskEventHandler += OnNewBidAskEventUpdateLimitPrices;
-            // NewBidAskEventHandler += OnNewBidAskEventCheckRiskLimits;  // Very correct, bit costs performance. Moved to a callback whenever underlying changed by x %
+            // Delta-band checks on tick equities: the filtered tick path is where a fast move shows
+            // up first. Second-resolution equities keep the UnderlyingMovedX trigger only.
+            NewBidAskEventHandler += OnNewBidAskEventCheckRiskLimits;
 
             RiskLimitExceededEventHandler += OnRiskLimitExceededEventHedge;
 
@@ -633,6 +658,63 @@ namespace QuantConnect.Algorithm.CSharp.Core
                 PriceCache[symbol] = Securities[symbol].Cache.Clone();
                 if (Cfg.PerfProfile) perfQuoteClone += Stopwatch.GetTimestamp() - cloneMark;
             }
+
+            // Equity on Tick. The feed filter already dropped quote ticks whose BBO did not change,
+            // so each tick here is a reason to reprice the equity hedge ticket and to re-check the
+            // delta band. Option repricing stays on the option quote bars above.
+            foreach (var ticksBySymbol in slice.Ticks)
+            {
+                Symbol symbol = ticksBySymbol.Key;
+                if (symbol.SecurityType != SecurityType.Equity) continue;
+                if (!Securities.TryGetValue(symbol, out Security equity) || equity.Resolution != Resolution.Tick) continue;
+                if (!Cfg.Ticker.Contains(symbol.Value)) continue;
+
+                bool hasQuote = false;
+                foreach (Tick tick in ticksBySymbol.Value)
+                {
+                    if (tick.TickType != TickType.Quote) continue;
+                    if (tick.BidPrice <= 0 || tick.AskPrice <= 0) continue;
+                    // The subscription filter is only applied by FileSystemDataFeed/R2; live feeds
+                    // bypass SubscriptionFilterEnumerator. Repeat the BBO check here so the live
+                    // tick path is filtered too.
+                    if (_equityTickBbo.TryGetValue(symbol, out var last) &&
+                        last.Bid == tick.BidPrice && last.Ask == tick.AskPrice)
+                    {
+                        continue;
+                    }
+                    _equityTickBbo[symbol] = (tick.BidPrice, tick.AskPrice);
+                    hasQuote = true;
+
+                    if (!_equityTickStats.TryGetValue(symbol, out EquityTickStats stats))
+                    {
+                        _equityTickStats[symbol] = stats = new EquityTickStats();
+                    }
+                    stats.Ticks++;
+                    long second = tick.EndTime.Ticks / TimeSpan.TicksPerSecond;
+                    if (second != stats.LastSecond)
+                    {
+                        stats.SecondBars++;
+                        stats.LastSecond = second;
+                    }
+                    decimal mid = (tick.BidPrice + tick.AskPrice) / 2m;
+                    if (stats.HasMid && mid != stats.LastMid)
+                    {
+                        stats.MidChanges++;
+                    }
+                    stats.LastMid = mid;
+                    stats.HasMid = true;
+                }
+
+                if (hasQuote)
+                {
+                    long publishMark = Cfg.PerfProfile ? Stopwatch.GetTimestamp() : 0;
+                    Publish(new NewBidAskEventArgs(symbol));
+                    PriceCache[symbol] = equity.Cache.Clone();
+                    if (Cfg.PerfProfile) perfQuotePublish += Stopwatch.GetTimestamp() - publishMark;
+                }
+            }
+
+            LogEquityTickStats();
 
             long perfPublish = 0;
             long perfQuotes = 0;
@@ -2598,6 +2680,30 @@ namespace QuantConnect.Algorithm.CSharp.Core
             StoreOrderTicket(orderTicket, quote, signal.UtilityOrder);
             return orderTicket;
         }
+        /// <summary>One line per minute per equity: how many filtered quote ticks arrived versus the
+        /// second bars they replace, and how many of those ticks moved the mid. BBO-change ticks are
+        /// a superset of mid changes (bid and ask can move together and leave the mid unchanged).</summary>
+        private void LogEquityTickStats()
+        {
+            if (_equityTickStatsLastLog == DateTime.MinValue)
+            {
+                _equityTickStatsLastLog = Time;
+                return;
+            }
+            if (Time - _equityTickStatsLastLog < TimeSpan.FromMinutes(1)) return;
+            _equityTickStatsLastLog = Time;
+
+            foreach (var (symbol, stats) in _equityTickStats)
+            {
+                if (stats.Ticks == 0) continue;
+                double ticksPerBar = stats.SecondBars > 0 ? (double)stats.Ticks / stats.SecondBars : 0;
+                double midPerBar = stats.SecondBars > 0 ? (double)stats.MidChanges / stats.SecondBars : 0;
+                Log($"{Time} EquityTickStats: {symbol} ticks={stats.Ticks} secondBars={stats.SecondBars} " +
+                    $"ticksPerBar={ticksPerBar:F2} midChanges={stats.MidChanges} midChangesPerBar={midPerBar:F2}");
+                stats.Ticks = stats.SecondBars = stats.MidChanges = 0;
+            }
+        }
+
         public void UpdateLimitPrice(Symbol symbol)
         {
             PerfReprices++;

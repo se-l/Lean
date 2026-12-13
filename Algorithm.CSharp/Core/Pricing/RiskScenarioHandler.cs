@@ -717,7 +717,6 @@ namespace QuantConnect.Algorithm.CSharp.Core.Pricing
             DateTime nextReleaseDate = _algo.NextReleaseDate(underlying).Date;
             DateTime prevReleaseDate = _algo.PreviouReleaseDate(underlying).Date;
 
-
             List<SweepScheduleCfg> cfgSchedules = _algo.Cfg.SweepSchedules.TryGetValue(underlying, out cfgSchedules) ? cfgSchedules : _algo.Cfg.SweepSchedules[CfgDefault];
             _schedules[equity] = cfgSchedules.Select((s) => new SweepSchedule(s)).ToList();
         }

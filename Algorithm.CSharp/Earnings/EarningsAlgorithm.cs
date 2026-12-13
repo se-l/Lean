@@ -773,23 +773,29 @@ namespace QuantConnect.Algorithm.CSharp.Earnings
             }
 
             bool loggedBestMarginalUtil = false;
-            
+            // Best-ranked first: the presumed-fill IVs must describe the book Lean will actually
+            // hold. Applying every portfolio let each worse book overwrite the best one's IVs.
+            var presumedIvApplied = new HashSet<Symbol>();
+
             foreach (TargetPortfolioPb pf in targetPfs.OrderBy(pf => pf.Objective).Reverse())
             {
                 Symbol pfSymbol = string.IsNullOrEmpty(pf.Underlying) || !Securities.ContainsKey(pf.Underlying)
                     ? underlying
                     : Securities[pf.Underlying].Symbol;
-                
-                pf.Ivs.DoForEach(kvp =>
+
+                if (presumedIvApplied.Add(pfSymbol))
                 {
-                    Symbol symbol = ResolveOptionContract(pfSymbol, kvp.Key);
-                    if (symbol != null && Securities.ContainsKey(symbol))
+                    pf.Ivs.DoForEach(kvp =>
                     {
-                        if (Securities[symbol].Type != SecurityType.Option) return;
-                        Option option = (Option)Securities[symbol];
-                        PresumedFillIV[option] = kvp.Value;
-                    }
-                });
+                        Symbol symbol = ResolveOptionContract(pfSymbol, kvp.Key);
+                        if (symbol != null && Securities.ContainsKey(symbol))
+                        {
+                            if (Securities[symbol].Type != SecurityType.Option) return;
+                            Option option = (Option)Securities[symbol];
+                            PresumedFillIV[option] = kvp.Value;
+                        }
+                    });
+                }
 
                 if (string.IsNullOrEmpty(pf.Underlying) || !Securities.ContainsKey(pf.Underlying))
                 {
@@ -1197,11 +1203,7 @@ namespace QuantConnect.Algorithm.CSharp.Earnings
                 // is a post-earnings book with its own size; it must not inherit the earnings
                 // schedule, whose windows are anchored to the NEXT release and are empty here.
                 bool thetaProfile = UseThetaProfile(underlying);
-                int requestNContracts = thetaProfile
-                    ? Math.Max(1, Cfg.ThetaTargetContracts)
-                    : RequestContractsHandlers.TryGetValue(underlying, out RequestContractsHandler contractsHandler)
-                        ? contractsHandler.GetContractsRequested()
-                        : 0;
+                int requestNContracts = RequestContractsHandlers.TryGetValue(underlying, out RequestContractsHandler contractsHandler) ? contractsHandler.GetContractsRequested() : 0;
                 int heldContracts = HeldOptionContracts(underlying);
 
                 if (!LiveMode && !thetaProfile && requestNContracts <= heldContracts)  // refactor contractsLimit to UsedMarginLimit

@@ -36,20 +36,9 @@ namespace QuantConnect.Algorithm.CSharp.Core
         /// { "_": 7, "AMAT": -1 }. Was hardcoded to 7 in UtilityOrderEarnings.GetUtilityTargetHoldings.
         /// </summary>
         /// <summary>
-        /// Initial-margin budget for the theta-capture profile, USD. Per underlying, "_" is the
-        /// default: { "_": 10000, "AMAT": 7500 }. Consumed by the IBKR/OCC TIMS initial-margin
-        /// constraint in the solver (initial = 110 % of maintenance).
+        /// Initial-margin budget for the theta-capture profile, USD. Per underlying, "_" is the default. 
         /// </summary>
-        public Dictionary<string, double> ThetaMarginBudget { get; set; } = new Dictionary<string, double>();
-
-        /// <summary>
-        /// Gross option-lot budget sent to the theta-capture solver. Theta is a post-earnings book
-        /// and does not use the earnings RequestContracts schedule (whose windows are anchored to
-        /// the next release); this is its own size lever. Per-underlying overrides can be added
-        /// later if needed.
-        /// </summary>
-        public int ThetaTargetContracts { get; set; } = 40;
-
+        public Dictionary<string, double> ThetaMarginBudget { get; set; } = new Dictionary<string, double> { { "_", 2000.0 } };
         public Dictionary<string, int> MinDteClosePosition { get; set; }
         public Dictionary<string, DiscountParams> DiscountParams { get; set; }
         public decimal RiskLimitEODDelta100BpUSDTotalLong { get; set; }
@@ -61,7 +50,6 @@ namespace QuantConnect.Algorithm.CSharp.Core
         public Dictionary<string, decimal> TrailingHedgePct { get; set; }
         public Dictionary<string, decimal> MaxOptionOrderQuantity { get; set; }
         public Dictionary<string, decimal> TargetMaxEquityPositionUSD { get; set; }
-        public Dictionary<string, double> MarginUtilScaleFactor { get; set; }
         public int MinSubmitRequestsUnprocessedBlockingSubmit { get; set; }
         public int MinCancelRequestsUnprocessedBlockingSubmit { get; set; }
         // Pegged Orders not in use because IB limits number of simultaneous pegged orders.
@@ -120,6 +108,15 @@ namespace QuantConnect.Algorithm.CSharp.Core
         /// </summary>
         public Dictionary<string, int> EquityHedgePricingMode { get; set; }
 
+        /// <summary>
+        /// Theta-capture fill cap, as a FRACTION OF THE QUOTED SPREAD: how far past the solver's
+        /// presumed fill price a theta quote may walk. 0 = hard limit at the solver IV; 0.5 = the
+        /// presumed fill (e.g. mid) may be relaxed to the touch. The sweep curve, its target and
+        /// its ratio are unchanged — they are clamped by this. Only applied when the side being
+        /// filled is the side of the target holding (the response IV is the solver's target side).
+        /// </summary>
+        public double ThetaFillIvTolerance { get; set; } = 0.5;
+
         /// <summary>Band shape for equity delta hedging: "intercept" (intercept + |Gamma| factor, the
         /// historical rule) or "gamma" (width = expected delta drift over the rehedge horizon). Per
         /// underlying, "_" is the default; the gamma mode needs the three knobs below.
@@ -128,6 +125,12 @@ namespace QuantConnect.Algorithm.CSharp.Core
         /// that underlying, and several ticks share one slice. One repricing per contract per slice is
         /// enough (quotes do not change within a slice) and removes most of the backtest's cost.</summary>
         public bool PriceUpdateOncePerSlice { get; set; } = true;
+
+        /// <summary>Subscribe the equity at Tick while option contracts stay on the second. The
+        /// equity's quote ticks are filtered to BBO changes (EquityQuoteChangeFilter) and only the
+        /// equity hedge ticket is repriced on that path; option repricing stays on option quote
+        /// bars. Requires tick tables in the cheap feed for the backtest sessions.</summary>
+        public bool EquityTickResolution { get; set; }
 
         /// <summary>Emit PERF lines with section timings and call counters. Diagnostic only.</summary>
         public bool PerfProfile { get; set; }
@@ -179,8 +182,8 @@ namespace QuantConnect.Algorithm.CSharp.Core
         /// <summary>Test placement: sell price = bid + this fraction of the spread (0.4 = mid − 0.1·spread).</summary>
         public double TestPlacementSellSpreadFraction { get; set; } = 0.5;
 
-        /// <summary>Fill model for options in backtests: "vega" (probabilistic) or "theta-test" (delayed, fixed price).</summary>
-        public string FillModelMode { get; set; } = "vega";
+        /// <summary>Fill model for options in backtests: "theta-test", or "probabilistic".</summary>
+        public string FillModelMode { get; set; } = "theta-test";
 
         /// <summary>Mean fill delay in seconds for the "theta-test" fill model (memoryless, per quote).</summary>
         public double FillDelaySeconds { get; set; } = 30.0;

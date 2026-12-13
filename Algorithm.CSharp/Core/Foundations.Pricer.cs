@@ -186,7 +186,45 @@ namespace QuantConnect.Algorithm.CSharp.Core
                 price = LimitPriceToBBO(qr, price);
             }
 
+            // The solver's fill IV is a HARD cap on what the sweep may pay. The theta book was
+            // selected assuming each leg fills at `fill_frac` of the quoted spread, and the response
+            // ships that IV. Tolerance is in spread units: 0 = exactly the solver IV, 0.5 = the
+            // presumed fill (mid) may be relaxed to the touch. The sweep's own target and ratio are
+            // untouched — this only clamps the result.
+            if (UseThetaProfile(qr.Underlying) && FillMatchesTargetSide(qr))
+            {
+                decimal? presumed = PriceModelPresumedFill(qr);
+                if (presumed is > 0)
+                {
+                    decimal tolerance = (decimal)Cfg.ThetaFillIvTolerance * spread;
+                    decimal cap = qr.OrderDirection == OrderDirection.Buy
+                        ? presumed.Value + tolerance
+                        : presumed.Value - tolerance;
+                    decimal uncapped = price;
+                    price = TakeDefensivePrice(qr.OrderDirection, price, cap);
+                    price = LimitPriceToBBO(qr, price);
+                    if (price != uncapped)
+                    {
+                        Log($"{Time} GetPricePostEarningsReleasePricer(): {qr.Option.Symbol.Value} capped at solver IV — uncapped={uncapped:0.0000} cap={cap:0.0000} presumed={presumed.Value:0.0000} tol={Cfg.ThetaFillIvTolerance:0.00} bid={bid:0.0000} ask={ask:0.0000}");
+                    }
+                }
+            }
+
             return price;
+        }
+
+        /// <summary>
+        /// True when the side being filled is the side of the theta target holding. The response's
+        /// presumed-fill IV describes the solver's target side; capping an unwind (the opposite side)
+        /// with it would apply the wrong IV, so those quotes are left to the sweep alone.
+        /// </summary>
+        private bool FillMatchesTargetSide(QuoteRequest<Option> qr)
+        {
+            if (!TargetHoldings.TryGetValue(qr.Option.Symbol, out decimal target) || target == 0)
+            {
+                return false;
+            }
+            return qr.OrderDirection == (target > 0 ? OrderDirection.Buy : OrderDirection.Sell);
         }
 
         private decimal? PriceModelPresumedFill(QuoteRequest<Option> qr)

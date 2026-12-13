@@ -26,6 +26,13 @@ namespace QuantConnect.Algorithm.CSharp.Core
             }
             else if (newBidAsk.Symbol.SecurityType == SecurityType.Equity)
             {
+                // Tick equity: hedge pricing only. Option repricing stays on the option quote bars
+                // (second); repricing the chain on every equity tick would be O(chain) per tick.
+                if (Securities[newBidAsk.Symbol].Resolution == Resolution.Tick)
+                {
+                    UpdateLimitPrice(newBidAsk.Symbol);
+                    return;
+                }
                 var scopedTickets = orderTickets.Keys.ToList().Where(k => k.SecurityType == SecurityType.Option && k.Underlying == newBidAsk.Symbol && orderTickets[k].Count > 0).ToHashSet();  // ToHashSet(): ToList, avoid concurrent modification error
                 scopedTickets.Add(newBidAsk.Symbol);
                 scopedTickets.DoForEach(UpdateLimitPrice);
@@ -33,10 +40,11 @@ namespace QuantConnect.Algorithm.CSharp.Core
         }
         public void OnNewBidAskEventCheckRiskLimits(object? sender, NewBidAskEventArgs newBidAsk)
         {
-            if (newBidAsk.Symbol.SecurityType == SecurityType.Equity)
-            {
-                PfRisk.CheckHandleDeltaRiskExceedingBand(newBidAsk.Symbol);
-            }
+            if (newBidAsk.Symbol.SecurityType != SecurityType.Equity) return;
+            // Only the tick path: second-resolution equities are checked by the UnderlyingMovedX
+            // threshold, as before.
+            if (Securities[newBidAsk.Symbol].Resolution != Resolution.Tick) return;
+            PfRisk.CheckHandleDeltaRiskExceedingBand(newBidAsk.Symbol);
         }
         public void OnMarketRegimesChange(object? sender, MarketRegimesChangeEventArgs e)
         {

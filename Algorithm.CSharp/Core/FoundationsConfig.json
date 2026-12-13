@@ -65,11 +65,7 @@
 
   "EquityShortingRate": 0.1,
   "DiscountRateMarket": 0.0435, // https://www.bloomberg.com/markets/rates-bonds/government-bonds/us.  Needs to become a TS.
-
-  /// OrderUtils Discounting Spread
-  "MarginUtilScaleFactor": {
-    "_": 0.1
-  },
+  
   "MinUtility": {
     "_": 0
   },  
@@ -119,25 +115,44 @@
       },
       // After release. Short aggressively SOD.
       {
+        // Theta > Gamma
         "MarketRegime": "PostEarningsRelease",
-        "Start": "09:40",
+        "Start": "10:00",
         "End": "11:30",
+        "Duration": "01:30",
+        "Direction": "Sell"
+      },
+      {
+        // EOD gap de-risk
+        "MarketRegime": "PostEarningsRelease",
+        "Start": "15:00",
+        "End": "16:00",
         "Duration": "00:30",
         "Direction": "Sell"
       },
       {
+        // Gamma > Theta
         "MarketRegime": "PostEarningsRelease",
-        "Start": "11:45",
-        "End": "14:30",
+        "Start": "09:30",
+        "End": "10:00",
+        "Duration": "00:15",
+        "Direction": "Buy"
+      },
+      {
+        // Vol cheap
+        "MarketRegime": "PostEarningsRelease",
+        "Start": "12:00",
+        "End": "15:00",
         "Duration": "01:30",
         "Direction": "Buy"
       },
       {
+        // EOD gap de-risk
         "MarketRegime": "PostEarningsRelease",
-        "Start": "14:30",
+        "Start": "15:00",
         "End": "16:00",
-        "Duration": "01:30",
-        "Direction": "Sell"
+        "Duration": "00:30",
+        "Direction": "Buy"
       }
     ]
   },
@@ -246,6 +261,9 @@
   // Band shape for the delta hedge: "intercept" (20 + |Gamma|) or "gamma" (expected delta drift over
   // HedgeBandHorizonMinutes). Beta = fraction of the band the hedge lands on (1 = edge, 0.5 = half way
   // back to flat). Beta < 1 is the hysteresis that stops the next tick breaching again.
+  // Equity on Tick while option contracts stay on Second: quote ticks are filtered to BBO changes
+  // (EquityQuoteChangeFilter) and only the equity hedge ticket is repriced on that path.
+  "EquityTickResolution": false,
   "PriceUpdateOncePerSlice": true,
   "PerfProfile": false,
   "PerfProfileMinMs": 25,
@@ -258,8 +276,8 @@
   "OrderPlacement": { "_": "sweep" },
   "TestPlacementBuySpreadFraction": 0.6,
   "TestPlacementSellSpreadFraction": 0.4,
-  // Option fill model in backtests: "vega" (probabilistic, production) or "theta-test" (delayed, fixed price).
-  "FillModelMode": "vega",
+  // Option fill model in backtests: "theta-test"
+  "FillModelMode": "theta-test",
   "FillDelaySeconds": 30,
   "FillSpreadExponent": 1,
   // Full greek snapshot for PnL attribution (vanna/volga/decays/speed); false keeps it to the mask.
@@ -281,13 +299,17 @@
   "SweepMemoMs": 0,
   "SweepMemoIvTolerance": 0.02,
   // "invert" = price -> IV (exact, attribution grade); "vega" = surface σ ∓ halfspread/vega (backtests).
-  "BidAskIvMode": { "_": "vega" },
+  "BidAskIvMode": { "_": "invert" },
   "HedgeBandMode": { "_": "intercept" },
   "HedgeBandHorizonMinutes": { "_": 30 },
   "HedgeBandBeta": { "_": 1.0 },
   "MaxDesiredOrders": 20,
   // How many portfolios Mind is asked for (proto NPortfolios) and how many Lean keeps.
   "MaxTargetPortfolios": 1,
+  // Theta fill cap, FRACTION OF THE QUOTED SPREAD past the solver's presumed fill price:
+  // 0 = hard at the solver IV, 0.5 = presumed fill (e.g. mid) may be relaxed to the touch.
+  // Applied only when the fill side matches the target holding; the sweep itself is unchanged.
+  "ThetaFillIvTolerance": 0.5,
   // One pricer round trip for every greek of a node (was: one per greek, ~40 per contract).
   // Hedge delta composition: "surface" adds the vega × dσ/dS smile term (risk surface) to the
   // sticky-strike delta; "none" keeps the historical sticky-strike-only hedge.
@@ -319,7 +341,5 @@
   "RequestTargetPortfolioOnMinAfterOpen": {"_":  [10, 345]},
   "UnderlyingMovedX2RequestTargetPortfolio": {"_":  0.04},
   "UnderlyingMovedX2CheckDeltaRiskExceedingBand": {"_":  0.002},
-  "ThetaMarginBudget": {"_":  5000},
-  // Gross option-lot budget for the post-earnings theta-capture solver (not the earnings schedule).
-  "ThetaTargetContracts": 40
+  "ThetaMarginBudget": {"_":  2000}
 }

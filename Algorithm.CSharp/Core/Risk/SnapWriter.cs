@@ -53,11 +53,18 @@ namespace QuantConnect.Algorithm.CSharp.Core.Risk
         private long _failed;
 
         /// <summary>
-        /// One setting, resolved config.json first (which already honours an env var of the same
-        /// name) and then the CLICKHOUSE_* env var, so container jobs and local runs agree.
+        /// One setting. The URL is env-first: a backtest runs on whichever host the scheduler
+        /// picks, so the ClickHouse endpoint belongs to the run (CLICKHOUSE_URL from the sweep
+        /// defaults), not to the image. The rest stay config-first with an env fallback, which is
+        /// how the container has always supplied the credentials.
         /// </summary>
-        private static string Setting(string key, string envKey, string fallback)
+        private static string Setting(string key, string envKey, string fallback, bool envFirst = false)
         {
+            if (envFirst)
+            {
+                string fromEnv = Environment.GetEnvironmentVariable(envKey);
+                if (!string.IsNullOrWhiteSpace(fromEnv)) return fromEnv.Trim();
+            }
             string value = Config.Get(key, string.Empty);
             if (!string.IsNullOrWhiteSpace(value)) return value.Trim();
             value = Environment.GetEnvironmentVariable(envKey);
@@ -65,12 +72,12 @@ namespace QuantConnect.Algorithm.CSharp.Core.Risk
         }
 
         public static bool IsConfigured =>
-            !string.IsNullOrWhiteSpace(Setting("clickhouse-url", "CLICKHOUSE_URL", string.Empty));
+            !string.IsNullOrWhiteSpace(Setting("clickhouse-url", "CLICKHOUSE_URL", string.Empty, envFirst: true));
 
         public SnapWriter(Foundations algo)
         {
             _algo = algo ?? throw new ArgumentNullException(nameof(algo));
-            _url = Setting("clickhouse-url", "CLICKHOUSE_URL", string.Empty).TrimEnd('/');
+            _url = Setting("clickhouse-url", "CLICKHOUSE_URL", string.Empty, envFirst: true).TrimEnd('/');
             _user = Setting("clickhouse-user", "CLICKHOUSE_USER", "seb");
             _password = Setting("clickhouse-password", "CLICKHOUSE_PASSWORD", string.Empty);
             _database = Setting("clickhouse-database", "CLICKHOUSE_DATABASE", "research");

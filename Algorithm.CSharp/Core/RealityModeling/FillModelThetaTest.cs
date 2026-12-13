@@ -7,8 +7,7 @@ using QuantConnect.Securities;
 namespace QuantConnect.Algorithm.CSharp.Core.RealityModeling
 {
     /// <summary>
-    /// Fixed-price, delayed-fill model for strategy studies (portfolio rolls, theta capture). Same
-    /// two-stage structure as <see cref="FillModelVega"/> — the base immediate fill first, then one
+    /// Fixed-price, delayed-fill model for strategy studies (portfolio rolls, theta capture). base immediate fill first, then one
     /// probabilistic fill — with the two expensive parts replaced:
     ///
     /// Price: a buy fills at <c>bid + fBuy·spread</c>, a sell at <c>bid + fSell·spread</c>, clamped to the

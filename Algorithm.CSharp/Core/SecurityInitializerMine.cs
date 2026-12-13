@@ -68,9 +68,8 @@ namespace QuantConnect.Algorithm.CSharp.Core
 
             if (!_algo.LiveMode && security.Type == SecurityType.Option)
             {
-                // Vega-weighted probabilistic fill model: pFill = 1 - exp(-vega * weight * spreadTerm),
-                // with vega from the contract's previous-day quote (OptionContractWrap, cached once per
-                // contract per day).
+                // Backtest option fills are selected below; the probabilistic path consumes fresh
+                // option quote bars and never uses trade-bar timestamps for passive exposure.
                 _algo.SeedDailyTradeBars.Remove(security.Symbol);
                 if (string.Equals(_algo.Cfg.FillModelMode, "theta-test", StringComparison.OrdinalIgnoreCase))
                 {
@@ -79,8 +78,8 @@ namespace QuantConnect.Algorithm.CSharp.Core
                 }
                 else
                 {
-                    security.SetFillModel(FillModelVega.FromConfig(_algo));
-                    _algo.Log($"SecurityInitializer.Initialize FillModelVega: {symbol}.");
+                    security.SetFillModel(FillModelThetaTest.FromConfig(_algo));
+                    _algo.Log($"SecurityInitializer.Initialize FillModelThetaTest: {symbol}.");
                 }
             }
             else if(!_algo.LiveMode)
@@ -97,6 +96,12 @@ namespace QuantConnect.Algorithm.CSharp.Core
             if (security.Type == SecurityType.Equity)
             {
                 Equity equity = (Equity)security;
+                if (security.Resolution == Resolution.Tick)
+                {
+                    // Drop quote ticks that do not move the BBO; the equity hedge is repriced from
+                    // the survivors in Foundations.OnDataCore's tick loop.
+                    security.SetDataFilter(new EquityQuoteChangeFilter());
+                }
                 if (!_algo.QuoteBarConsolidators.ContainsKey(symbol))
                 {
                     _algo.QuoteBarConsolidators[symbol] = new QuoteBarConsolidator(TimeSpan.FromSeconds(1));
