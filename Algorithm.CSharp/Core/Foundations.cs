@@ -199,6 +199,11 @@ namespace QuantConnect.Algorithm.CSharp.Core
         public int SignalQuantityDflt = 9999;
         public ConcurrentDictionary<Symbol, decimal> TargetHoldings = new();
         protected readonly ConcurrentDictionary<Symbol, List<TargetPortfolioPb>> TargetPortfolios = new();
+
+        // A response may arrive in parts (IsLastTransmission=false until the final message). Only
+        // the current transmission's books may stay live: leaving earlier solves in the list made
+        // the merge below union them, so two 10-lot books became a 20-lot target.
+        protected readonly ConcurrentDictionary<Symbol, bool> TargetPortfoliosInTransmission = new();
         protected IUtilityOrderFactory UtilityOrderFactory;
         public Dictionary<Symbol, double> LastDeltaAcrossDsOptionsOnly = new();
         public readonly ConcurrentDictionary<Holding, double> MarginalUtility = new();
@@ -345,7 +350,7 @@ namespace QuantConnect.Algorithm.CSharp.Core
                 // Lean keys Securities by Symbol, so this is one subscription at one resolution —
                 // adding the same equity twice (Second then Tick) does not give two feeds.
                 Resolution equityResolution = Cfg.EquityTickResolution ? Resolution.Tick : resolution;
-                var equity = AddEquity(ticker, resolution: equityResolution, Market.USA, fillForward: false, extendedMarketHours: true);
+                var equity = AddEquity(ticker, resolution: equityResolution, Market.USA, fillForward: false, extendedMarketHours: false);
                 if (equityResolution == Resolution.Tick)
                 {
                     Log($"{Time} InitializeAlgo: {ticker} equity on Tick (hedge path), option contracts on {resolution}.");
@@ -3409,17 +3414,14 @@ namespace QuantConnect.Algorithm.CSharp.Core
         /// Release date is referred to as last trading session before earnings release, so adding a day.
         /// </summary>
         /// <param name="underlying"></param>
-        /// <param name="days"></param>
         /// <returns></returns>
-        public bool IsAfterEarningsRelease(Symbol underlying, int days = 60)
+        public bool IsAfterEarningsRelease(Symbol underlying)
         {
             // The post-release window must not extend into the next release's prep window:
             // a quarter shorter than `days` would otherwise put us "after" the previous release
             // on the next release's entry day (CBRS: 06-23 → 08-12, 50 days).
             if (IsPreparingEarningsRelease(underlying)) return false;
-
-            DateTime prevReleaseDate = PreviouReleaseDate(underlying);
-            return Time.Date > prevReleaseDate.Date && Time.Date <= (prevReleaseDate + TimeSpan.FromDays(days)).Date;
+            return Time.Date > PreviouReleaseDate(underlying).Date;
         }
 
         /// <summary>

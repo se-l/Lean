@@ -338,8 +338,14 @@
   // below Lean's own 15-minute unprocessed-request runtime error.
   "OrderSubmissionCancelSeconds": 120,
   "ThetaProfileEnabled": 1,
+  // Theta capture: keep the per-fill target-portfolio request. false = the book is taken from
+  // RequestTargetPortfolioOnMinAfterOpen and UnderlyingMovedX2RequestTargetPortfolio jumps only;
+  // the EarningsRelease path keeps its per-fill request either way.
+  "ThetaRequestPortfolioOnFill": false,
   "RequestTargetPortfolioOnMinAfterOpen": {"_":  [10, 345]},
   "UnderlyingMovedX2RequestTargetPortfolio": {"_":  0.04},
   "UnderlyingMovedX2CheckDeltaRiskExceedingBand": {"_":  0.002},
-  "ThetaMarginBudget": {"_":  2000}
+  "ThetaMarginBudget": {"_":  2000},
+  // Gross option-lot budget for the post-earnings theta-capture solver (not the earnings schedule).
+  "ThetaTargetContracts": 10
 }

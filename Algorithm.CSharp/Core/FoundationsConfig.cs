@@ -39,6 +39,13 @@ namespace QuantConnect.Algorithm.CSharp.Core
         /// Initial-margin budget for the theta-capture profile, USD. Per underlying, "_" is the default. 
         /// </summary>
         public Dictionary<string, double> ThetaMarginBudget { get; set; } = new Dictionary<string, double> { { "_", 2000.0 } };
+        /// <summary>
+        /// Gross option-lot budget sent to the theta-capture solver. Theta is a post-earnings book
+        /// and does not use the earnings RequestContracts schedule (whose windows are anchored to
+        /// the next release); this is its own size lever. Per-underlying overrides can be added
+        /// later if needed.
+        /// </summary>
+        public int ThetaTargetContracts { get; set; } = 10;
         public Dictionary<string, int> MinDteClosePosition { get; set; }
         public Dictionary<string, DiscountParams> DiscountParams { get; set; }
         public decimal RiskLimitEODDelta100BpUSDTotalLong { get; set; }
@@ -212,6 +219,23 @@ namespace QuantConnect.Algorithm.CSharp.Core
         /// Non-scheduled requests stay suppressed in backtest.
         /// </summary>
         public bool BacktestRequestPortfolioOnScheduleOnly { get; set; }
+
+        /// <summary>
+        /// Theta-capture profile only: keep the per-fill target-portfolio request — the
+        /// <c>RequestTargetPortfolios(underlying)</c> line in <c>OnOrderEventDelayed</c>'s
+        /// <c>OnOptionFill</c> task. False (default) leaves the theta book to
+        /// <see cref="RequestTargetPortfolioOnMinAfterOpen"/> and the configured
+        /// <see cref="UnderlyingMovedX2RequestTargetPortfolio"/> jumps only: a fill already re-derives
+        /// the book from the cached response, and re-solving at the new spot returns a different strike
+        /// set, so every fill re-strikes the body and cancels the batch that fill just left working
+        /// (measured live on CRWD: 7 requests, 63 tickets, 34 OCA groups in five minutes). Only that
+        /// call site reads this flag — scheduled fetches, the UnderlyingMovedX jump, algorithm start,
+        /// restart recovery and the external command all request unconditionally. The EarningsRelease
+        /// path is unaffected in either state: there the fill is the event that re-solves the book
+        /// around the release.
+        /// Env: <c>ThetaRequestPortfolioOnFill=true</c>.
+        /// </summary>
+        public bool ThetaRequestPortfolioOnFill { get; set; } = false;
 
         /// <summary>
         /// Corner and wing width as quantiles of the underlying's gap distribution, plus the lookback

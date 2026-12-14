@@ -424,7 +424,22 @@ namespace QuantConnect.Algorithm.CSharp.Earnings
                         ReduceTargetPortfolios(underlying, orderEvent.Symbol, orderEvent.FillQuantity);
                         SetTargetHoldingsFromTargetPortfolios(underlying); // After earnings
                         CancelOrdersNotAlignedWithTargetPortfolio();
-                        RequestTargetPortfolios(underlying); // Before earnings
+
+                        // Theta capture (post-earnings carry book) takes its target from the schedule
+                        // (RequestTargetPortfolioOnMinAfterOpen) and from the configured UnderlyingMovedX jumps only.
+                        bool thetaProfile = UseThetaProfile(underlying);
+                        if (!thetaProfile || Cfg.ThetaRequestPortfolioOnFill)
+                        {
+                            RequestTargetPortfolios(underlying); // Before earnings
+                        }
+                        else
+                        {
+                            LogOncePerDay($"ThetaRequestOnFillOff:{underlying.Value}",
+                                $"{Time} OnOptionFill: {underlying} fill — per-fill target-portfolio request suppressed " +
+                                $"(ThetaRequestPortfolioOnFill=false); the book is taken from the schedule and " +
+                                $"UnderlyingMovedX jumps only.");
+                        }
+
                         RequestPfRiskScenarios(underlying);
                         if (!LiveMode)
                         {
@@ -516,7 +531,27 @@ namespace QuantConnect.Algorithm.CSharp.Earnings
 
             var nextReleaseDate = NextReleaseDate(underlying);
 
-            foreach (TargetPortfolioPb portfolio in TargetPortfolios[underlying].ToList())
+            // The theta profile has ONE target book. The earnings path merges the response's
+            // alternatives by keeping the most extreme side (Math.Min/Max below); for theta that
+            // unioned separate solves — two 10-lot books became a 20-lot target, and ten sessions
+            // ended holding 46 gross lots across seven expiries against a 9-symbol / 10-lot target.
+            // Take the best book of this transmission and drop the rest for this underlying.
+            List<TargetPortfolioPb> books = TargetPortfolios[underlying].ToList();
+            // Contracts we were targeting before the replacement: after the rebuild each one must be
+            // either in the book or an explicit 0, never simply forgotten.
+            List<Symbol> previous = new();
+            if (thetaProfile)
+            {
+                previous = TargetHoldings.Where(kvp => Underlying(kvp.Key) == underlying)
+                                         .Select(kvp => kvp.Key).ToList();
+                books = books.OrderByDescending(pf => pf.Objective).Take(1).ToList();
+                foreach (var stale in previous)
+                {
+                    TargetHoldings.TryRemove(stale, out _);
+                }
+            }
+
+            foreach (TargetPortfolioPb portfolio in books)
             {
                 Log(
                     $"{Time} {underlying} WeightedAvgDNLV: {portfolio.ResultStressTestDs.WeightedDnlv:0.00}, Obj: {portfolio.Objective:0.00}, TargetPortfolio: {Portfolio2String(portfolio)}");
@@ -565,8 +600,42 @@ namespace QuantConnect.Algorithm.CSharp.Earnings
                 }
             }
 
+            if (thetaProfile)
+            {
+                RestoreResidualTargets(underlying, previous);
+            }
+
             Log(
-                $"{Time} SetTargetHoldingsFromTargetPortfolios: Underlying={underlying}, TargetHoldings={string.Join(", ",  TargetHoldings.Select(kvp => $"{kvp.Key}:{kvp.Value}"))}");
+                $"{Time} SetTargetHoldingsFromTargetPortfolios: Underlying={underlying}, TargetHoldings={string.Join(", ", TargetHoldings.Where(kvp => Underlying(kvp.Key) == underlying).Select(kvp => $"{kvp.Key}:{kvp.Value}"))}");
+        }
+
+        /// <summary>
+        /// Re-arm the close path for contracts the rebuild dropped. Order generation only iterates
+        /// TargetHoldings (LogDifferenceTargetHoldingsOrderTickets), so anything we still hold must
+        /// keep a target entry — 0 meaning "close it" — or it is simply carried forever. Ten sessions
+        /// of that left 32 option symbols / 46 gross lots against a 9-symbol / 10-lot target.
+        ///
+        /// Iterates the previous target list rather than enumerating Portfolio: Portfolio's
+        /// enumerator dereferences Security objects and threw NullReferenceException from a
+        /// scheduled event (bt.4.CRWD-1019, 10/20), which stopped the whole algorithm. The
+        /// per-symbol indexer is safe and an unexpected holding only costs one log line.
+        /// </summary>
+        private void RestoreResidualTargets(Symbol underlying, List<Symbol> previous)
+        {
+            foreach (Symbol symbol in previous)
+            {
+                if (TargetHoldings.ContainsKey(symbol)) continue;
+                try
+                {
+                    if (!Securities.ContainsKey(symbol)) continue;
+                    if (Portfolio[symbol].Quantity == 0) continue;
+                    TargetHoldings[symbol] = 0m;
+                }
+                catch (Exception error)
+                {
+                    Error($"{Time} RestoreResidualTargets: {symbol} skipped — {error.Message}");
+                }
+            }
         }
 
         /// <summary>
@@ -803,6 +872,13 @@ namespace QuantConnect.Algorithm.CSharp.Earnings
                     continue;
                 }
                 underlying = pfSymbol;
+                // Start of a transmission: drop the books from the previous solve. Multi-part
+                // transmissions keep appending until IsLastTransmission, which ends the run.
+                if (!TargetPortfoliosInTransmission.TryGetValue(underlying, out bool inFlight) || !inFlight)
+                {
+                    TargetPortfolios[underlying] = new List<TargetPortfolioPb>();
+                    TargetPortfoliosInTransmission[underlying] = true;
+                }
                 if (TargetPortfolios.TryGetValue(underlying, out List<TargetPortfolioPb> list))
                 {
                     list.Add(pf);
@@ -810,6 +886,11 @@ namespace QuantConnect.Algorithm.CSharp.Earnings
                 else
                 {
                     TargetPortfolios[underlying] = new List<TargetPortfolioPb> { pf };
+                }
+                // Final part of this transmission: the next response starts a fresh book set.
+                if (e.ResponseTargetPortfolios.IsLastTransmission)
+                {
+                    TargetPortfoliosInTransmission[underlying] = false;
                 }
 
                 foreach (var kvp in (pf.MarginalUtility.Count > 0
@@ -1203,7 +1284,12 @@ namespace QuantConnect.Algorithm.CSharp.Earnings
                 // is a post-earnings book with its own size; it must not inherit the earnings
                 // schedule, whose windows are anchored to the NEXT release and are empty here.
                 bool thetaProfile = UseThetaProfile(underlying);
-                int requestNContracts = RequestContractsHandlers.TryGetValue(underlying, out RequestContractsHandler contractsHandler) ? contractsHandler.GetContractsRequested() : 0;
+
+                int requestNContracts = thetaProfile
+                    ? Math.Max(1, Cfg.ThetaTargetContracts)
+                    : RequestContractsHandlers.TryGetValue(underlying, out RequestContractsHandler contractsHandler)
+                        ? contractsHandler.GetContractsRequested()
+                        : 0;
                 int heldContracts = HeldOptionContracts(underlying);
 
                 if (!LiveMode && !thetaProfile && requestNContracts <= heldContracts)  // refactor contractsLimit to UsedMarginLimit

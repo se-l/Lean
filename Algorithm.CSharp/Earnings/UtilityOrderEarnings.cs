@@ -43,8 +43,12 @@ namespace QuantConnect.Algorithm.CSharp.Earnings
                 _algo.MarginalUtility.TryGetValue(Holding, out double marginalUtil);
                 if (marginalUtil != 0)
                 {
-                    // MarginalUtility can be for either adding or removing a symbol from the portfolio. Marginal is not just for adding. Done this way as utility is non-linear. Direction is chosen based on TargetPortfolio.
-                    return marginalUtil * Math.Sign(Quantity) + UtilityCapitalCostPerDay + UtilityTransactionCosts;
+                    // MarginalUtility is already direction-aware: mind reports the value of the last
+                    // lot in the direction of the solved position (u(q) - u(q - sign(q))), and the
+                    // dictionary is keyed by that same sign. Multiplying by Sign(Quantity) again
+                    // flipped every profitable short into a negative PV — a Sell -1 showed
+                    // UtilityPV=-75.33 while the book's composite utility was +166.53.
+                    return marginalUtil + UtilityCapitalCostPerDay + UtilityTransactionCosts;
                 }
 
                 return 0;

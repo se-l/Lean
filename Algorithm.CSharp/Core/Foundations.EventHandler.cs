@@ -52,6 +52,7 @@ namespace QuantConnect.Algorithm.CSharp.Core
             if (e.MarketRegimes.Contains(MarketRegime.PreEarningsReleaseBeforeMarketClose))
             {
                 ClearTargetHoldings(e.Symbol);
+                ClearTargetPortfolios(e.Symbol);
                 CancelOrdersNotAlignedWithTargetPortfolio();
             }
         }

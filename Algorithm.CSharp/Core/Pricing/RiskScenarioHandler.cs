@@ -155,13 +155,16 @@ namespace QuantConnect.Algorithm.CSharp.Core.Pricing
             }
 
             PfRiskScenarios[equity] = scenarios
-                .Where(s => s.Score > 0)
+                // Rank, do not threshold on Score. A score is mind's marginal for the last lot in
+                // the direction of its solved position; a funding wing is legitimately negative (it
+                // pays for the body), so `Score > 0` silently deleted every wing from the candidate
+                // set and the structure could only be completed from leftovers. The economic gate
+                // is the composite utility (MinUtility) at quote time, not the candidate score.
                 .Where(s => SubscribedOption(equity, GetOptionHolding(equity, s.HoldingsHedge)?.Symbol) != null)
                 // Only the best scenarios are actionable, and every survivor costs a full utility
                 // evaluation in GetDesiredOrders (two utilities, each with a greek vector across DS
                 // buckets: 736 scenarios measured ~94 s of compute per pass). Keeping the top 100 by
-                // score bounds the loop without changing which hedge wins — the discarded tail is
-                // exactly what the loop's minUtility gate rejects.
+                // score bounds the loop without changing which hedge wins.
                 .OrderByDescending(s => s.Score)
                 .Take(MaxScenarios)
                 .ToArray();
