@@ -29,7 +29,7 @@ namespace QuantConnect.Lean.Engine.TransactionHandlers
     /// </summary>
     /// <remarks>
     /// Workers pull from one shared queue, so the load spreads across them instead of pinning each order to a thread
-    /// up front. To keep a single order (or combo group) in order, only one of its requests runs at a time. While one
+    /// up front. To keep a single order, combo group or OCA group in order, only one of its requests runs at a time. While one
     /// runs the rest wait parked, and the same worker takes them next in arrival order. This state only exists while
     /// an order has requests in flight, so nothing needs releasing once the order closes. When a single consumer
     /// drains the queue, a lone fixed worker or the caller itself in synchronous mode (through
@@ -42,9 +42,9 @@ namespace QuantConnect.Lean.Engine.TransactionHandlers
         // the shared queue of requests cleared to run. every worker pulls from here so the load stays balanced
         private readonly IBusyCollection<WorkItem> _readyQueue;
         private readonly List<Thread> _threads;
-        // for each order (or combo group) being processed, the follow up requests waiting their turn in arrival order,
+        // for each order (or combo/OCA group) being processed, the follow up requests waiting their turn in arrival order,
         // or null until a second request actually needs parking. while the key is here the order is already running
-        private readonly Dictionary<(bool IsGroup, long Id), Queue<OrderRequest>> _inFlight = new();
+        private readonly Dictionary<string, Queue<OrderRequest>> _inFlight = new();
         // guards the in flight map, the threads list and the growth/shutdown flags
         private readonly object _lock = new object();
         // maximum number of worker threads the pool can grow to on demand
@@ -146,7 +146,7 @@ namespace QuantConnect.Lean.Engine.TransactionHandlers
         /// </summary>
         /// <param name="request">The order request to process</param>
         /// <param name="order">The order the request belongs to, used to keep its requests ordered. Optional for submit
-        /// requests, whose order id and combo group are read from the request itself.</param>
+        /// requests, whose order id, combo group and OCA group are read from the request itself.</param>
         public void Dispatch(OrderRequest request, Order order = null)
         {
             // a single consumer drains in arrival order across all orders, no need to serialize per order
@@ -385,15 +385,31 @@ namespace QuantConnect.Lean.Engine.TransactionHandlers
         }
 
         /// <summary>
-        /// Builds the routing key that ties an order's requests together, the combo group when it has one, otherwise
-        /// the order itself. Order ids and group ids are separate counters that can share a value, so the flag keeps
-        /// a simple order and a combo group from colliding. Submit requests are dispatched before the order exists,
-        /// so the id and combo group are taken from the request in that case.
+        /// Builds the routing key that ties an order's requests together: the local OCA group when it has one,
+        /// otherwise the combo group when it has one, otherwise the order itself. Local OCA groups are stored as
+        /// a string on the order/request and are separate from the combo <see cref="GroupOrderManager"/> id.
+        /// The key prefixes keep order ids, combo group ids and OCA group strings from colliding. Submit requests
+        /// are dispatched before the order exists, so the group and id are taken from the request in that case.
         /// </summary>
-        private static (bool IsGroup, long Id) GetRoutingKey(OrderRequest request, Order order)
+        private static string GetRoutingKey(OrderRequest request, Order order)
         {
-            var group = order?.GroupOrderManager ?? (request as SubmitOrderRequest)?.GroupOrderManager;
-            return group?.Id > 0 ? (true, group.Id) : (false, (long)(order?.Id ?? request.OrderId));
+            var submitRequest = request as SubmitOrderRequest;
+            var ocaGroup = order?.OcaGroup;
+            if (string.IsNullOrEmpty(ocaGroup))
+            {
+                ocaGroup = submitRequest?.OcaGroup;
+            }
+            if (!string.IsNullOrEmpty(ocaGroup))
+            {
+                return "oca:" + ocaGroup;
+            }
+
+            var group = order?.GroupOrderManager ?? submitRequest?.GroupOrderManager;
+            if (group?.Id > 0)
+            {
+                return "group:" + group.Id;
+            }
+            return "order:" + (order?.Id ?? request.OrderId);
         }
 
         /// <summary>
@@ -402,9 +418,9 @@ namespace QuantConnect.Lean.Engine.TransactionHandlers
         private readonly struct WorkItem
         {
             public OrderRequest Request { get; }
-            public (bool IsGroup, long Id) Key { get; }
+            public string Key { get; }
 
-            public WorkItem(OrderRequest request, (bool IsGroup, long Id) key)
+            public WorkItem(OrderRequest request, string key)
             {
                 Request = request;
                 Key = key;
