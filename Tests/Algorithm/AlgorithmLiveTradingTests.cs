@@ -90,6 +90,7 @@ namespace QuantConnect.Tests.Algorithm
 
         public string Name => "NullBrokerage";
         public bool IsConnected { get; } = true;
+        public bool ConcurrencyEnabled { get; set; }
         public List<Order> GetOpenOrders() { return new List<Order>(); }
         public List<Holding> GetAccountHoldings() { return new List<Holding>(); }
         public List<CashAmount> GetCashBalance() { return new List<CashAmount>(); }

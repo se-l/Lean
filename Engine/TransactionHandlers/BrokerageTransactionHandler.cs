@@ -57,10 +57,10 @@ namespace QuantConnect.Lean.Engine.TransactionHandlers
         private int _failedCashSyncAttempts;
 
         /// <summary>
-        /// OrderQueue holds the newly updated orders from the user algorithm waiting to be processed. Once
-        /// orders are processed they are moved into the Orders queue awaiting the brokerage response.
+        /// Runs order requests on worker threads that pull from a single shared queue, keeping each order's
+        /// requests in order while growing the pool on demand as the threads get saturated.
         /// </summary>
-        protected IBusyCollection<OrderRequest> _orderRequestQueue;
+        private OrderRequestProcessingPool _threadPool;
 
         /// <summary>
         /// OrderRequest queue for unprocessed submit requests.
@@ -76,9 +76,6 @@ namespace QuantConnect.Lean.Engine.TransactionHandlers
         /// </summary>
         protected ConcurrentDictionary<int, CancelOrderRequest> _cancelRequestsUnprocessed = new();
         protected ConcurrentDictionary<string, OrderStatus> _ocaGroupStatus = new();
-
-        private Thread _processingThread;
-        private readonly CancellationTokenSource _cancellationTokenSource = new CancellationTokenSource();
 
         private readonly ConcurrentQueue<OrderEvent> _orderEvents = new ConcurrentQueue<OrderEvent>();
 
@@ -196,8 +193,6 @@ namespace QuantConnect.Lean.Engine.TransactionHandlers
             {
                 throw new ArgumentNullException(nameof(brokerage));
             }
-            // multi threaded queue, used for live deployments
-            _orderRequestQueue = new BusyBlockingCollection<OrderRequest>();
             // we don't need to do this today because we just initialized/synced
             _resultHandler = resultHandler;
 
@@ -254,11 +249,42 @@ namespace QuantConnect.Lean.Engine.TransactionHandlers
                 HandleOrderUpdated(e);
             };
 
-            IsActive = true;
-
             _algorithm = algorithm;
             InitializeTransactionThread();
         }
+
+        /// <summary>
+        /// Whether the transaction thread pool can grow on demand to process order requests concurrently.
+        /// When false a single worker thread is used.
+        /// </summary>
+        protected virtual bool ConcurrencyEnabled => _brokerage.ConcurrencyEnabled;
+
+        /// <summary>
+        /// Whether order requests are drained synchronously by the algorithm thread instead of by background
+        /// worker threads. Used by backtesting deployments.
+        /// </summary>
+        protected virtual bool SynchronousProcessing => false;
+
+        /// <summary>
+        /// The maximum number of transaction threads the pool can grow to
+        /// </summary>
+        protected virtual int MaximumTransactionThreads => Config.GetInt("maximum-transaction-threads", 10);
+
+        /// <summary>
+        /// The number of transaction threads the pool starts with
+        /// </summary>
+        protected virtual int MinimumTransactionThreads => Config.GetInt("minimum-transaction-threads", 2);
+
+        /// <summary>
+        /// The number of transaction threads currently running
+        /// </summary>
+        protected int ProcessingThreadsCount => _threadPool?.ThreadCount ?? 0;
+
+        /// <summary>
+        /// Boolean flag indicating the transaction threads are busy.
+        /// False indicates they are completely finished processing and ready to be terminated.
+        /// </summary>
+        public bool IsActive => _threadPool?.IsActive ?? false;
 
         /// <summary>
         /// Create and start the transaction thread, who will be in charge of processing
@@ -266,15 +292,20 @@ namespace QuantConnect.Lean.Engine.TransactionHandlers
         /// </summary>
         protected virtual void InitializeTransactionThread()
         {
-            _processingThread = new Thread(Run) { IsBackground = true, Name = "Transaction Thread" };
-            _processingThread.Start();
-        }
+            Action<OrderRequest> processRequest = request =>
+            {
+                Log.Trace($"BrokerageTransactionHandler.Run(): Processing request: {request}");
+                HandleOrderRequest(request);
+                ProcessAsynchronousEvents();
+            };
+            Action<Exception> onError = error => _algorithm.SetRuntimeError(error, "HandleOrderRequest");
 
-        /// <summary>
-        /// Boolean flag indicating the Run thread method is busy.
-        /// False indicates it is completely finished processing and ready to be terminated.
-        /// </summary>
-        public bool IsActive { get; private set; }
+            // backtesting drains a single queue synchronously on the algorithm thread, live deployments use
+            // background worker threads: a single one, or growing on demand up to the maximum when concurrent.
+            _threadPool = SynchronousProcessing
+                ? OrderRequestProcessingPool.Synchronous(processRequest, onError)
+                : new OrderRequestProcessingPool(ConcurrencyEnabled, MinimumTransactionThreads, MaximumTransactionThreads, processRequest, onError);
+        }
 
         #region Order Request Processing
 
@@ -348,7 +379,7 @@ namespace QuantConnect.Lean.Engine.TransactionHandlers
                 _openOrderTickets.TryAdd(ticket.OrderId, ticket);
                 _completeOrderTickets.TryAdd(ticket.OrderId, ticket);
                 _submitRequestsUnprocessed.TryAdd(request.OrderId, request);
-                _orderRequestQueue.Add(request);
+                _threadPool.Dispatch(request);
                 Log.Trace("BrokerageTransactionHandler.AddOrder(): Added request to requestQueue. LeanID=" + ticket.OrderId);
 
                 // wait for the transaction handler to set the order reference into the new order ticket,
@@ -384,7 +415,7 @@ namespace QuantConnect.Lean.Engine.TransactionHandlers
         }
 
         /// <summary>
-        /// Wait for the order to be handled by the <see cref="_processingThread"/>
+        /// Wait for the order to be handled by the <see cref="_threadPool"/>
         /// </summary>
         /// <param name="ticket">The <see cref="OrderTicket"/> expecting to be submitted</param>
         protected virtual void WaitForOrderSubmission(OrderTicket ticket)
@@ -469,7 +500,7 @@ namespace QuantConnect.Lean.Engine.TransactionHandlers
                 {
                     request.SetResponse(OrderResponse.Success(request), OrderRequestStatus.Processing);
                     _updateRequestsUnprocessed.TryAdd(request.OrderId, request);
-                    _orderRequestQueue.Add(request);
+                    _threadPool.Dispatch(request, order);
                 }
             }
             catch (Exception err)
@@ -550,7 +581,7 @@ namespace QuantConnect.Lean.Engine.TransactionHandlers
                     _submitRequestsUnprocessed.TryRemove(request.OrderId, out _);
                     _updateRequestsUnprocessed.TryRemove(request.OrderId, out _);
 
-                    _orderRequestQueue.Add(request);
+                    _threadPool.Dispatch(request, order);
                 }
             }
             catch (Exception err)
@@ -693,30 +724,12 @@ namespace QuantConnect.Lean.Engine.TransactionHandlers
         }
 
         /// <summary>
-        /// Primary thread entry point to launch the transaction thread.
+        /// Drains the pending order requests on the calling thread. Used by synchronous (non concurrent)
+        /// deployments, where the algorithm thread pumps the request queue itself.
         /// </summary>
-        protected void Run()
+        protected void ProcessPendingRequests()
         {
-            try
-            {
-                foreach (var request in _orderRequestQueue.GetConsumingEnumerable(_cancellationTokenSource.Token))
-                {
-                    Log.Trace($"BrokerageTransactionHandler.Run(): Processing request: {request}");
-                    HandleOrderRequest(request);
-                    ProcessAsynchronousEvents();
-                }
-            }
-            catch (Exception err)
-            {
-                // unexpected error, we need to close down shop
-                _algorithm.SetRuntimeError(err, "HandleOrderRequest");
-            }
-
-            if (_processingThread != null)
-            {
-                Log.Trace("BrokerageTransactionHandler.Run(): Ending Thread...");
-                IsActive = false;
-            }
+            _threadPool.ProcessPending();
         }
 
         /// <summary>
@@ -737,7 +750,7 @@ namespace QuantConnect.Lean.Engine.TransactionHandlers
             // in backtesting we need to wait for orders to be removed from the queue and finished processing
             if (!_algorithm.LiveMode)
             {
-                if (_orderRequestQueue.IsBusy && !_orderRequestQueue.WaitHandle.WaitOne(Time.OneSecond, _cancellationTokenSource.Token))
+                if (_threadPool.WaitForProcessing(Time.OneSecond))
                 {
                     Log.Error("BrokerageTransactionHandler.ProcessSynchronousEvents(): Timed out waiting for request queue to finish processing.");
                 }
@@ -812,19 +825,8 @@ namespace QuantConnect.Lean.Engine.TransactionHandlers
         /// </summary>
         public void Exit()
         {
-            var timeout = TimeSpan.FromSeconds(60);
-            if (_processingThread != null)
-            {
-                // only wait if the processing thread is running
-                if (_orderRequestQueue.IsBusy && !_orderRequestQueue.WaitHandle.WaitOne(timeout))
-                {
-                    Log.Error("BrokerageTransactionHandler.Exit(): Exceed timeout: " + (int)(timeout.TotalSeconds) + " seconds.");
-                }
-            }
-
-            _processingThread?.StopSafely(timeout, _cancellationTokenSource);
-            IsActive = false;
-            _cancellationTokenSource.DisposeSafely();
+            // Dispose drains the queued requests (CompleteAdding) and waits for the threads before stopping
+            _threadPool.DisposeSafely();
         }
 
         /// <summary>

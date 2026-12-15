@@ -56,18 +56,24 @@ namespace QuantConnect.Lean.Engine.TransactionHandlers
             _algorithm = algorithm;
 
             base.Initialize(algorithm, brokerage, resultHandler);
-
-            // non blocking implementation
-            _orderRequestQueue = new BusyCollection<OrderRequest>();
         }
+
+        /// <summary>
+        /// For backtesting order requests are processed synchronously by the algorithm thread, only live
+        /// deployments with a concurrency enabled brokerage use background transaction threads
+        /// </summary>
+        protected override bool SynchronousProcessing => !(ConcurrencyEnabled && _algorithm.LiveMode);
 
         /// <summary>
         /// Processes all synchronous events that must take place before the next time loop for the algorithm
         /// </summary>
         public override void ProcessSynchronousEvents()
         {
-            // we process pending order requests our selves
-            Run();
+            if (SynchronousProcessing)
+            {
+                // we process pending order requests our selves
+                ProcessPendingRequests();
+            }
 
             base.ProcessSynchronousEvents();
 
@@ -97,8 +103,15 @@ namespace QuantConnect.Lean.Engine.TransactionHandlers
         /// <param name="ticket">The <see cref="OrderTicket"/> expecting to be submitted</param>
         protected override void WaitForOrderSubmission(OrderTicket ticket)
         {
+            if (!SynchronousProcessing)
+            {
+                // let the base class handle this
+                base.WaitForOrderSubmission(ticket);
+                return;
+            }
+
             // we submit the order request our selves
-            Run();
+            ProcessPendingRequests();
 
             if (!ticket.OrderSet.WaitOne(10))
             {
@@ -108,15 +121,6 @@ namespace QuantConnect.Lean.Engine.TransactionHandlers
                     $"The order request (Id={ticket.OrderId}) was not submitted. " +
                     "See the OrderRequest.Response for more information");
             }
-        }
-
-        /// <summary>
-        /// For backtesting order requests will be processed by the algorithm thread
-        /// sequentially at <see cref="WaitForOrderSubmission"/> and <see cref="ProcessSynchronousEvents"/>
-        /// </summary>
-        protected override void InitializeTransactionThread()
-        {
-            // nop
         }
     }
 }
