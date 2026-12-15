@@ -263,7 +263,7 @@
   // back to flat). Beta < 1 is the hysteresis that stops the next tick breaching again.
   // Equity on Tick while option contracts stay on Second: quote ticks are filtered to BBO changes
   // (EquityQuoteChangeFilter) and only the equity hedge ticket is repriced on that path.
-  "EquityTickResolution": false,
+  "EquityTickResolution": true,
   "PriceUpdateOncePerSlice": true,
   "PerfProfile": false,
   "PerfProfileMinMs": 25,

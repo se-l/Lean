@@ -1191,7 +1191,8 @@ namespace QuantConnect.Algorithm.CSharp.Core
                         }
                         else if (!Securities.Keys.Contains(underlyingTicker))
                         {
-                            AddEquity(underlyingTicker, resolution, Market.USA, fillForward: false, extendedMarketHours: true);
+                            Resolution equityResolution = Cfg.EquityTickResolution ? Resolution.Tick : resolution;
+                            AddEquity(underlyingTicker, equityResolution, Market.USA, fillForward: false, extendedMarketHours: false);
                         }
                     }
 
