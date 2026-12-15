@@ -420,14 +420,21 @@ namespace QuantConnect.Algorithm.CSharp.Earnings
                     {
                         LastDeltaAcrossDsOptionsOnly.Remove(Underlying(orderEvent.Symbol));
 
-                        ClearTargetHoldings(underlying);
+                        // The theta rebuild replaces the whole target map (book ∪ holdings), so
+                        // wiping it here first only erases the exit targets of every held contract
+                        // the cached book no longer names. The earnings path still merges into the
+                        // existing map (Math.Min/Max across books) and needs the clean slate.
+                        bool thetaProfile = UseThetaProfile(underlying);
+                        if (!thetaProfile)
+                        {
+                            ClearTargetHoldings(underlying);
+                        }
                         ReduceTargetPortfolios(underlying, orderEvent.Symbol, orderEvent.FillQuantity);
                         SetTargetHoldingsFromTargetPortfolios(underlying); // After earnings
                         CancelOrdersNotAlignedWithTargetPortfolio();
 
                         // Theta capture (post-earnings carry book) takes its target from the schedule
                         // (RequestTargetPortfolioOnMinAfterOpen) and from the configured UnderlyingMovedX jumps only.
-                        bool thetaProfile = UseThetaProfile(underlying);
                         if (!thetaProfile || Cfg.ThetaRequestPortfolioOnFill)
                         {
                             RequestTargetPortfolios(underlying); // Before earnings
@@ -530,112 +537,122 @@ namespace QuantConnect.Algorithm.CSharp.Earnings
             }
 
             var nextReleaseDate = NextReleaseDate(underlying);
+            List<TargetPortfolioPb> books = TargetPortfolios[underlying].ToList();
 
             // The theta profile has ONE target book. The earnings path merges the response's
             // alternatives by keeping the most extreme side (Math.Min/Max below); for theta that
             // unioned separate solves — two 10-lot books became a 20-lot target, and ten sessions
             // ended holding 46 gross lots across seven expiries against a 9-symbol / 10-lot target.
-            // Take the best book of this transmission and drop the rest for this underlying.
-            List<TargetPortfolioPb> books = TargetPortfolios[underlying].ToList();
-            // Contracts we were targeting before the replacement: after the rebuild each one must be
-            // either in the book or an explicit 0, never simply forgotten.
-            List<Symbol> previous = new();
+            // Take the best book and treat it as the complete target map for this underlying: the
+            // book's holdings, plus every option of this underlying we still hold that the book
+            // does not name at 0 (close it). Building the whole map and swapping it in keeps
+            // TargetHoldings a function of (book, holdings) — no caller has to hand this function
+            // an empty map, and a held contract the book drops cannot fall out of the order path
+            // (CaptureScope admits only contracts ContractScopedForNewPosition finds in the map).
             if (thetaProfile)
             {
-                previous = TargetHoldings.Where(kvp => Underlying(kvp.Key) == underlying)
-                                         .Select(kvp => kvp.Key).ToList();
-                books = books.OrderByDescending(pf => pf.Objective).Take(1).ToList();
-                foreach (var stale in previous)
+                var next = new Dictionary<Symbol, decimal>();
+                TargetPortfolioPb best = books.OrderByDescending(pf => pf.Objective).FirstOrDefault();
+                if (best != null)
+                {
+                    Log(
+                        $"{Time} {underlying} WeightedAvgDNLV: {best.ResultStressTestDs.WeightedDnlv:0.00}, Obj: {best.Objective:0.00}, TargetPortfolio: {Portfolio2String(best)}");
+                    foreach (var holding in best.Holdings.Values)
+                    {
+                        // Resolved WITHOUT requiring a subscription: TargetHoldings is what the
+                        // subscription sync diffs against, so a first-time contract must land here
+                        // before it is carried.
+                        Symbol option = ResolveOptionContract(underlying, holding.Symbol);
+                        if (option == null || option.SecurityType != SecurityType.Option)
+                        {
+                            Log($"{Time} SetTargetHoldingsFromTargetPortfolios: {underlying} cannot resolve '{holding.Symbol}' from SymbolCache or the session chain. Skipping.");
+                            continue;
+                        }
+                        next[option] = (int)holding.Quantity;
+                    }
+                }
+
+                try
+                {
+                    foreach (Security security in Securities.Values)
+                    {
+                        if (security.Type != SecurityType.Option) continue;
+                        Symbol symbol = security.Symbol;
+                        if (symbol.IsCanonical()) continue;
+                        if (security.Holdings.Quantity == 0) continue;
+                        if (Underlying(symbol) != underlying) continue;
+                        if (next.ContainsKey(symbol)) continue;
+                        next[symbol] = 0m;
+                    }
+                }
+                catch (Exception error)
+                {
+                    Error($"{Time} SetTargetHoldingsFromTargetPortfolios: held-option scan for {underlying} failed — {error.Message}");
+                }
+
+                foreach (Symbol stale in TargetHoldings.Keys.Where(k => Underlying(k) == underlying).ToList())
                 {
                     TargetHoldings.TryRemove(stale, out _);
                 }
-            }
-
-            foreach (TargetPortfolioPb portfolio in books)
-            {
-                Log(
-                    $"{Time} {underlying} WeightedAvgDNLV: {portfolio.ResultStressTestDs.WeightedDnlv:0.00}, Obj: {portfolio.Objective:0.00}, TargetPortfolio: {Portfolio2String(portfolio)}");
-                foreach (var holding in portfolio.Holdings.Values)
+                foreach (var kvp in next)
                 {
-                    // Resolved WITHOUT requiring a subscription: TargetHoldings is what the subscription
-                    // sync diffs against, so a first-time contract must land here before it is carried.
-                    Symbol option = ResolveOptionContract(underlying, holding.Symbol);
-                    if (option == null || option.SecurityType != SecurityType.Option)
-                    {
-                        Log($"{Time} SetTargetHoldingsFromTargetPortfolios: {underlying} cannot resolve '{holding.Symbol}' from SymbolCache or the session chain. Skipping.");
-                        continue;
-                    }
-                    decimal quantity = (int)holding.Quantity;
-
-                    // Delaying adding highly liquid options to target portfolio until last trading session before release to allow room for spot moves.
-                    // Liquidity is only knowable for a carried contract; one we have not subscribed yet is not delayed.
-                    bool skipToday = !UseThetaProfile(underlying) &&
-                                     Securities.TryGetValue(option, out Security optionSecurity) &&
-                                     optionSecurity is Option security &&
-                                     IsPresumablyLiquid(security) && Time.Date < nextReleaseDate && quantity < 0;
-                    if (skipToday)
-                        Log($"{Time} {underlying} Skipping {option} from target portfolio because liquid and today is not release day.");
-
-                    quantity = (skipToday) ? 0 : quantity;
-
-                    if (TargetHoldings.TryGetValue(option, out decimal currentQuantity))
-                    {
-                        // To be removed if reduction of abs position comes in.
-                        if (currentQuantity * quantity < -0.5m)
-                        {
-                            Error(
-                                $"{Time} TargetPortfolio quantities have oppposite sides. {option} TargetHoldingQuantity:{currentQuantity}. PortfolioQuantity: {quantity} Fix API to not send contradicting instructions");
-                            // Simulate this whole pf first, ensure it's valid.
-                            break;
-                        }
-
-                        TargetHoldings[option] = quantity < 0
-                            ? Math.Min(currentQuantity, quantity)
-                            : Math.Max(currentQuantity, quantity);
-                    }
-                    else
-                    {
-                        TargetHoldings[option] = quantity;
-                    }
+                    TargetHoldings[kvp.Key] = kvp.Value;
                 }
             }
-
-            if (thetaProfile)
+            else
             {
-                RestoreResidualTargets(underlying, previous);
+                foreach (TargetPortfolioPb portfolio in books)
+                {
+                    Log(
+                        $"{Time} {underlying} WeightedAvgDNLV: {portfolio.ResultStressTestDs.WeightedDnlv:0.00}, Obj: {portfolio.Objective:0.00}, TargetPortfolio: {Portfolio2String(portfolio)}");
+                    foreach (var holding in portfolio.Holdings.Values)
+                    {
+                        // Resolved WITHOUT requiring a subscription: TargetHoldings is what the subscription
+                        // sync diffs against, so a first-time contract must land here before it is carried.
+                        Symbol option = ResolveOptionContract(underlying, holding.Symbol);
+                        if (option == null || option.SecurityType != SecurityType.Option)
+                        {
+                            Log($"{Time} SetTargetHoldingsFromTargetPortfolios: {underlying} cannot resolve '{holding.Symbol}' from SymbolCache or the session chain. Skipping.");
+                            continue;
+                        }
+                        decimal quantity = (int)holding.Quantity;
+
+                        // Delaying adding highly liquid options to target portfolio until last trading session before release to allow room for spot moves.
+                        // Liquidity is only knowable for a carried contract; one we have not subscribed yet is not delayed.
+                        bool skipToday =
+                                         Securities.TryGetValue(option, out Security optionSecurity) &&
+                                         optionSecurity is Option security &&
+                                         IsPresumablyLiquid(security) && Time.Date < nextReleaseDate && quantity < 0;
+                        if (skipToday)
+                            Log($"{Time} {underlying} Skipping {option} from target portfolio because liquid and today is not release day.");
+
+                        quantity = (skipToday) ? 0 : quantity;
+
+                        if (TargetHoldings.TryGetValue(option, out decimal currentQuantity))
+                        {
+                            // To be removed if reduction of abs position comes in.
+                            if (currentQuantity * quantity < -0.5m)
+                            {
+                                Error(
+                                    $"{Time} TargetPortfolio quantities have oppposite sides. {option} TargetHoldingQuantity:{currentQuantity}. PortfolioQuantity: {quantity} Fix API to not send contradicting instructions");
+                                // Simulate this whole pf first, ensure it's valid.
+                                break;
+                            }
+
+                            TargetHoldings[option] = quantity < 0
+                                ? Math.Min(currentQuantity, quantity)
+                                : Math.Max(currentQuantity, quantity);
+                        }
+                        else
+                        {
+                            TargetHoldings[option] = quantity;
+                        }
+                    }
+                }
             }
 
             Log(
                 $"{Time} SetTargetHoldingsFromTargetPortfolios: Underlying={underlying}, TargetHoldings={string.Join(", ", TargetHoldings.Where(kvp => Underlying(kvp.Key) == underlying).Select(kvp => $"{kvp.Key}:{kvp.Value}"))}");
-        }
-
-        /// <summary>
-        /// Re-arm the close path for contracts the rebuild dropped. Order generation only iterates
-        /// TargetHoldings (LogDifferenceTargetHoldingsOrderTickets), so anything we still hold must
-        /// keep a target entry — 0 meaning "close it" — or it is simply carried forever. Ten sessions
-        /// of that left 32 option symbols / 46 gross lots against a 9-symbol / 10-lot target.
-        ///
-        /// Iterates the previous target list rather than enumerating Portfolio: Portfolio's
-        /// enumerator dereferences Security objects and threw NullReferenceException from a
-        /// scheduled event (bt.4.CRWD-1019, 10/20), which stopped the whole algorithm. The
-        /// per-symbol indexer is safe and an unexpected holding only costs one log line.
-        /// </summary>
-        private void RestoreResidualTargets(Symbol underlying, List<Symbol> previous)
-        {
-            foreach (Symbol symbol in previous)
-            {
-                if (TargetHoldings.ContainsKey(symbol)) continue;
-                try
-                {
-                    if (!Securities.ContainsKey(symbol)) continue;
-                    if (Portfolio[symbol].Quantity == 0) continue;
-                    TargetHoldings[symbol] = 0m;
-                }
-                catch (Exception error)
-                {
-                    Error($"{Time} RestoreResidualTargets: {symbol} skipped — {error.Message}");
-                }
-            }
         }
 
         /// <summary>
