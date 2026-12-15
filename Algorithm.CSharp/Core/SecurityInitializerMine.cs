@@ -104,8 +104,17 @@ namespace QuantConnect.Algorithm.CSharp.Core
                 }
                 if (!_algo.QuoteBarConsolidators.ContainsKey(symbol))
                 {
-                    _algo.QuoteBarConsolidators[symbol] = new QuoteBarConsolidator(TimeSpan.FromSeconds(1));
-                    _algo.TradeBarConsolidators[symbol] = new TradeBarConsolidator(TimeSpan.FromSeconds(1));
+                    // Equity on Tick: build the 1-second bars off the tick stream. TickConsolidator
+                    // (output TradeBar) is attached to the Trade tick subscription and
+                    // TickQuoteBarConsolidator (output QuoteBar) to the Quote one; the bar
+                    // consolidators only accept pre-made bars and throw on Tick input.
+                    bool tick = security.Resolution == Resolution.Tick;
+                    _algo.QuoteBarConsolidators[symbol] = tick
+                        ? new TickQuoteBarConsolidator(TimeSpan.FromSeconds(1))
+                        : new QuoteBarConsolidator(TimeSpan.FromSeconds(1));
+                    _algo.TradeBarConsolidators[symbol] = tick
+                        ? new TickConsolidator(TimeSpan.FromSeconds(1))
+                        : new TradeBarConsolidator(TimeSpan.FromSeconds(1));
                 }
 
                 int samplePeriods = _algo.resolution switch
@@ -191,7 +200,9 @@ namespace QuantConnect.Algorithm.CSharp.Core
                 }
             }
 
-            if (security.Resolution == Resolution.Tick)
+            // Options only: the equity on Tick carries EquityQuoteChangeFilter (set above) and must
+            // not be overwritten by the option tick filter. Options stay on Second for now.
+            if (security.Type == SecurityType.Option && security.Resolution == Resolution.Tick)
             {
                 security.SetDataFilter(new OptionTickDataFilter(_algo));
             }

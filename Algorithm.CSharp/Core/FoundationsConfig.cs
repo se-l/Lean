@@ -139,6 +139,12 @@ namespace QuantConnect.Algorithm.CSharp.Core
         /// bars. Requires tick tables in the cheap feed for the backtest sessions.</summary>
         public bool EquityTickResolution { get; set; }
 
+        /// <summary>Equity on Tick: minimum relative mid move (fraction of spot; 0.0005 = 5 bps) before
+        /// an accepted quote tick reruns the hedge delta pass (delta-band check + equity hedge
+        /// repricing). Smaller BBO bounces are ignored for hedging; 0 restores every-tick evaluation.
+        /// </summary>
+        public double EquityTickHedgeMinSpotMove { get; set; } = 0.0005;
+
         /// <summary>Emit PERF lines with section timings and call counters. Diagnostic only.</summary>
         public bool PerfProfile { get; set; }
 

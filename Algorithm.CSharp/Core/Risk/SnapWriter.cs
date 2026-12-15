@@ -26,7 +26,7 @@ namespace QuantConnect.Algorithm.CSharp.Core.Risk
     /// so a local backtest needs no container env at all. The CLICKHOUSE_* spelling stays supported
     /// for the cloud jobs that already set it. With no URL resolved the writer is inert.
     ///   clickhouse-url       e.g. http://vultr1:8123      (env CLICKHOUSE_URL)
-    ///   clickhouse-user      default "seb"                (env CLICKHOUSE_USER)
+    ///   clickhouse-user      default "user"                (env CLICKHOUSE_USER)
     ///   clickhouse-password  "" — supply from the env     (env CLICKHOUSE_PASSWORD)
     ///   clickhouse-database  default "research"           (env CLICKHOUSE_DATABASE)
     ///   LEAN_RUN_ID          optional; falls back to CONTAINER_NAME then host:pid
@@ -78,7 +78,7 @@ namespace QuantConnect.Algorithm.CSharp.Core.Risk
         {
             _algo = algo ?? throw new ArgumentNullException(nameof(algo));
             _url = Setting("clickhouse-url", "CLICKHOUSE_URL", string.Empty, envFirst: true).TrimEnd('/');
-            _user = Setting("clickhouse-user", "CLICKHOUSE_USER", "seb");
+            _user = Setting("clickhouse-user", "CLICKHOUSE_USER", "user");
             _password = Setting("clickhouse-password", "CLICKHOUSE_PASSWORD", string.Empty);
             _database = Setting("clickhouse-database", "CLICKHOUSE_DATABASE", "research");
             _runId = ResolveRunId();

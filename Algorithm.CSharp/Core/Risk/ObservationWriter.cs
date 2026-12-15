@@ -84,7 +84,7 @@ namespace QuantConnect.Algorithm.CSharp.Core.Risk
         {
             _algo = algo ?? throw new ArgumentNullException(nameof(algo));
             _url = Setting("clickhouse-url", "CLICKHOUSE_URL", string.Empty).TrimEnd('/');
-            _user = Setting("clickhouse-user", "CLICKHOUSE_USER", "seb");
+            _user = Setting("clickhouse-user", "CLICKHOUSE_USER", "user");
             _password = Setting("clickhouse-password", "CLICKHOUSE_PASSWORD", string.Empty);
             _database = Setting("clickhouse-database", "CLICKHOUSE_DATABASE", "research");
             _runId = ResolveRunId();

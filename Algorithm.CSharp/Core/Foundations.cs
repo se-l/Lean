@@ -42,8 +42,8 @@ namespace QuantConnect.Algorithm.CSharp.Core
         /// </summary>
         public Dictionary<Symbol, List<TradeBar>> SeedDailyTradeBars = new();
 
-        public Dictionary<Symbol, QuoteBarConsolidator> QuoteBarConsolidators = new();
-        public Dictionary<Symbol, TradeBarConsolidator> TradeBarConsolidators = new();
+        public Dictionary<Symbol, IDataConsolidator> QuoteBarConsolidators = new();
+        public Dictionary<Symbol, IDataConsolidator> TradeBarConsolidators = new();
         public List<OrderEvent> OrderEvents = new();
         public ConcurrentDictionary<Symbol, List<OrderTicket>> orderTickets = new();
         public HashSet<string> optionTicker;
@@ -234,11 +234,13 @@ namespace QuantConnect.Algorithm.CSharp.Core
             public long SecondBars;
             public long MidChanges;
             public long LastSecond = -1;
+            public DateTime LastTickTime = DateTime.MinValue;   // last accepted quote tick (for price age)
             public decimal LastMid;
             public bool HasMid;
         }
         private readonly Dictionary<Symbol, EquityTickStats> _equityTickStats = new();
         private readonly Dictionary<Symbol, (decimal Bid, decimal Ask)> _equityTickBbo = new();
+        private readonly Dictionary<Symbol, decimal> _equityTickHedgeMid = new();
         private DateTime _equityTickStatsLastLog = DateTime.MinValue;
 
         private void ReportTask(string name, double ms)
@@ -675,6 +677,7 @@ namespace QuantConnect.Algorithm.CSharp.Core
                 if (!Cfg.Ticker.Contains(symbol.Value)) continue;
 
                 bool hasQuote = false;
+                decimal acceptedMid = 0m;
                 foreach (Tick tick in ticksBySymbol.Value)
                 {
                     if (tick.TickType != TickType.Quote) continue;
@@ -695,6 +698,7 @@ namespace QuantConnect.Algorithm.CSharp.Core
                         _equityTickStats[symbol] = stats = new EquityTickStats();
                     }
                     stats.Ticks++;
+                    stats.LastTickTime = tick.EndTime;
                     long second = tick.EndTime.Ticks / TimeSpan.TicksPerSecond;
                     if (second != stats.LastSecond)
                     {
@@ -702,6 +706,7 @@ namespace QuantConnect.Algorithm.CSharp.Core
                         stats.LastSecond = second;
                     }
                     decimal mid = (tick.BidPrice + tick.AskPrice) / 2m;
+                    acceptedMid = mid;
                     if (stats.HasMid && mid != stats.LastMid)
                     {
                         stats.MidChanges++;
@@ -712,10 +717,24 @@ namespace QuantConnect.Algorithm.CSharp.Core
 
                 if (hasQuote)
                 {
-                    long publishMark = Cfg.PerfProfile ? Stopwatch.GetTimestamp() : 0;
-                    Publish(new NewBidAskEventArgs(symbol));
+                    // Guard the delta pass: every accepted tick used to rerun the full risk delta
+                    // (band check + hedge reprice). Only republish when the mid moved at least
+                    // EquityTickHedgeMinSpotMove relative to the last republished mid; cumulative
+                    // small moves still trigger once they add up to the threshold.
+                    double minMove = Cfg.EquityTickHedgeMinSpotMove;
+                    bool hedgePassDue = true;
+                    if (minMove > 0 && _equityTickHedgeMid.TryGetValue(symbol, out decimal lastHedgeMid) && lastHedgeMid > 0)
+                    {
+                        hedgePassDue = Math.Abs(acceptedMid - lastHedgeMid) >= (decimal)minMove * lastHedgeMid;
+                    }
+                    if (hedgePassDue)
+                    {
+                        _equityTickHedgeMid[symbol] = acceptedMid;
+                        long publishMark = Cfg.PerfProfile ? Stopwatch.GetTimestamp() : 0;
+                        Publish(new NewBidAskEventArgs(symbol));
+                        if (Cfg.PerfProfile) perfQuotePublish += Stopwatch.GetTimestamp() - publishMark;
+                    }
                     PriceCache[symbol] = equity.Cache.Clone();
-                    if (Cfg.PerfProfile) perfQuotePublish += Stopwatch.GetTimestamp() - publishMark;
                 }
             }
 
@@ -2508,8 +2527,7 @@ namespace QuantConnect.Algorithm.CSharp.Core
             // Protect against ordering on stale data. Especially dangerous when restarting the algo.
             if (IsPriceStale(symbol))
             {
-                var cache = Securities[symbol].Cache;
-                var lastUpdated = cache.LastQuoteBarUpdate > cache.LastOHLCUpdate ? cache.LastQuoteBarUpdate : cache.LastOHLCUpdate;
+                var lastUpdated = LastPriceUpdateTime(symbol);
                 QuickLog(new Dictionary<string, string> { { "topic", "EXECUTION" }, { "msg", $"Price is stale. Not trading... Symbol={symbol}, LastUpdated={lastUpdated:O}" } });
                 return false;
             }
@@ -2517,10 +2535,37 @@ namespace QuantConnect.Algorithm.CSharp.Core
             return true;
         }
 
-        public bool IsPriceStale(Symbol symbol, TimeSpan? timeSpan = null)
+        /// <summary>
+        /// Latest evidence that the security's price is alive. The cache's bar stamps
+        /// (LastQuoteBarUpdate / LastOHLCUpdate) cover bar subscriptions; SecurityCache's tick
+        /// branch returns before setting them, so a Tick security falls back to the tick timestamps
+        /// below or it would read stale for the whole run.
+        /// </summary>
+        private DateTime LastPriceUpdateTime(Symbol symbol)
         {
             var cache = Securities[symbol].Cache;
-            var lastUpdated = cache.LastQuoteBarUpdate > cache.LastOHLCUpdate ? cache.LastQuoteBarUpdate : cache.LastOHLCUpdate;
+            var last = cache.LastQuoteBarUpdate > cache.LastOHLCUpdate ? cache.LastQuoteBarUpdate : cache.LastOHLCUpdate;
+            if (Securities[symbol].Resolution != Resolution.Tick) return last;
+
+            // The equity tick loop's last accepted QUOTE tick is the price the hedge mid is built from.
+            if (_equityTickStats.TryGetValue(symbol, out var stats) && stats.LastTickTime > last)
+            {
+                last = stats.LastTickTime;
+            }
+
+            // Lean core keeps the latest Tick (quote or trade, whichever is newer) in SecurityCache;
+            // covers any tick security that does not pass through the equity tick loop above.
+            if (cache.GetData<Tick>()?.EndTime is DateTime tickTime && tickTime > last)
+            {
+                last = tickTime;
+            }
+
+            return last;
+        }
+
+        public bool IsPriceStale(Symbol symbol, TimeSpan? timeSpan = null)
+        {
+            var lastUpdated = LastPriceUpdateTime(symbol);
             return (Time - lastUpdated) > (timeSpan ?? TimeSpan.FromMinutes(15));
         }
 
@@ -2950,7 +2995,8 @@ namespace QuantConnect.Algorithm.CSharp.Core
                 {
                     Log($"{Time} EquityHedgeQuantity: Market Orders present for {underlying} {orderedQuantityMarket} LeanID={string.Join(", ", marketOrders.Select(t => t.OrderId))}.");
                 }
-                Log($"{Time} EquityHedgeQuantity: DeltaTotal={deltaTotal}");//, deltaIVdSTotal={deltaIVdSTotal} (not used)");
+
+                Log($"{Time} EquityHedgeQuantity: DeltaTotal={deltaTotal}; S={MidPrice(underlying)}"); //, deltaIVdSTotal={deltaIVdSTotal} (not used)");
             }
 
             return Math.Round(quantity, 0);
@@ -2985,6 +3031,14 @@ namespace QuantConnect.Algorithm.CSharp.Core
                 cnt++;
 
                 decimal quantity = Math.Round(EquityHedgeQuantity(equity.Symbol));
+
+                // Only touch the hedge ticket when the delta implies a material size change: a
+                // 1-share wobble from rounding two nearly equal deltas is a cancel/replace at the
+                // broker and buys no risk reduction. Strict > 1 share change is required.
+                if (Math.Abs(quantity - ticket.Quantity) <= 1)
+                {
+                    continue;
+                }
 
                 decimal ts = TickSize(ticket.Symbol);
                 decimal ticketPrice = ticket.Get(OrderField.LimitPrice);

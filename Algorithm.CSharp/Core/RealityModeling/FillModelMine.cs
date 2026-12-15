@@ -98,7 +98,15 @@ namespace QuantConnect.Algorithm.CSharp.Core.RealityModeling
             var pricesEndTime = prices.EndTime.ConvertToUtc(asset.Exchange.TimeZone);
 
             // do not fill on stale data
-            if (pricesEndTime <= order.Time) return fill;
+            if (pricesEndTime <= order.Time)
+            {
+                if (asset.Type == SecurityType.Equity)
+                {
+                    LogEquityLimitNoFill(asset, order, limitPrice, "stale",
+                        $"pricesEndUtc={pricesEndTime:O} pricesEnd={prices.EndTime:O}");
+                }
+                return fill;
+            }
 
             // ── equities: reaching the mid is a fill ─────────────────────────────
             // The equity hedge is a marketable limit; waiting for the touch meant the order was
@@ -117,6 +125,8 @@ namespace QuantConnect.Algorithm.CSharp.Core.RealityModeling
                     fill.FillQuantity = quantity;
                     return fill;
                 }
+                LogEquityLimitNoFill(asset, order, limitPrice, mid <= 0 ? "no-mid" : "not-crossed",
+                    $"crossed={crossed}");
             }
 
             //-> Valid Live/Model Order:
@@ -165,6 +175,30 @@ namespace QuantConnect.Algorithm.CSharp.Core.RealityModeling
             return fill;
         }
 
+
+        private readonly Dictionary<int, (string Key, DateTime At)> _equityLimitNoFillLog = new();
+
+        /// <summary>
+        /// Throttled explanation for an equity limit order that did not fill: one TRACE line when the
+        /// reason, limit price or order status changes, and at most one per minute otherwise. Makes a
+        /// stuck hedge diagnosable without logging every tick.
+        /// </summary>
+        private void LogEquityLimitNoFill(Security asset, Order order, decimal limitPrice, string reason, string detail)
+        {
+            var now = asset.LocalTime;
+            string key = $"{reason}|limit={limitPrice}|status={order.Status}";
+            if (_equityLimitNoFillLog.TryGetValue(order.Id, out var last)
+                && last.Key == key && now - last.At < TimeSpan.FromSeconds(60))
+            {
+                return;
+            }
+            _equityLimitNoFillLog[order.Id] = (key, now);
+            var lastData = asset.Cache.GetData();
+            Log.Trace($"{now} FillModelMine.InternalLimitFill equity no-fill: order={order.Id} reason={reason} " +
+                $"limit={limitPrice} dir={order.Direction} bid={asset.BidPrice} ask={asset.AskPrice} mid={(asset.BidPrice + asset.AskPrice) / 2m} " +
+                $"orderTime={order.Time:O} lastData={lastData?.GetType().Name}@{lastData?.EndTime:O} {detail}");
+        }
+
         protected override Prices GetPrices(Security asset, OrderDirection direction)
         {
             var low = asset.Low;
@@ -181,9 +215,13 @@ namespace QuantConnect.Algorithm.CSharp.Core.RealityModeling
 
             // Only fill with data types we are subscribed to
             //var subscriptionTypes = GetSubscribedTypes(asset);
+            // Tick equity (hedge path): the cache still holds the seeded/backfilled TradeBar, and with
+            // only QuoteBar/TradeBar listed here GetPrices returned that stale bar's EndTime. The stale
+            // gate in InternalLimitFill (pricesEndTime <= order.Time) then rejected every equity limit
+            // order as stale and no hedge ever filled. Prefer the live tick stream when on Tick.
             HashSet<Type> subscriptionTypes = asset.Type switch
             {
-                //SecurityType.Option => new() { typeof(Tick) },
+                SecurityType.Equity when asset.Resolution == Resolution.Tick => new() { typeof(Tick) },
                 SecurityType.Option => new() { typeof(QuoteBar), typeof(TradeBar) },
                 SecurityType.Equity => new() { typeof(QuoteBar), typeof(TradeBar) },
             };
