@@ -175,7 +175,7 @@
   },
   "BacktestNearRealtimePacingEnabled": true,
   "MaxDelta100BpUSDSignalQuantity": {
-    "_": 150
+    "_": 300
   },
   "PricerOverridePricesWithPresumedIvFillDefensively": { "_": false },
   "TimeRangeReduceAbsDeltaPosition": {
@@ -243,11 +243,11 @@
       }
     ]
   },
-  "MinutesBeforeMarketCloseHedgeDeltaFlat": 2,
+  "MinutesBeforeMarketCloseHedgeDeltaFlat": 1,
   "MinutesBeforeMarketOpenHedgeDeltaFlat": 15,
   "MinutesAfterOpenMMWindowStarts": 1,
-  "MinutesBeforeCloseMMWindowEnds": 5,
-  "MinutesBeforeCloseHedgeToAcrossDs": 3,
+  "MinutesBeforeCloseMMWindowEnds": 1,
+  "MinutesBeforeCloseHedgeToAcrossDs": 2,
   "MinutesBeforeCloseIsPreEarningsReleaseEOD": 30,
   // 0-Aggressive (pay the spread, price at the touch); 1-Mid; 2-Passive (earn the spread, price one
   // tick inside). The key is clamped to the enum range, so 4/5 silently became Passive and the stale

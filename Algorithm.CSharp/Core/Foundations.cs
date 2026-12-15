@@ -1836,10 +1836,6 @@ namespace QuantConnect.Algorithm.CSharp.Core
             // QuantityToTargetHolding (and its delta cap) in SignalQuantity.
             if (UseThetaProfile(Underlying(scoped.Symbol)) && TargetHoldings.ContainsKey(scoped.Symbol))
             {
-                // One working order per contract at a time. Without this the target diff re-fires on
-                // every pass while the previous order is still resting: 27 submissions for the same
-                // contract in one run, 485 orders and 353 USD of fees against a 20-lot book.
-                if (Transactions.GetOpenOrders(scoped.Symbol).Count > 0) return null;
                 decimal toTarget = QuantityToTargetHolding(scoped.Symbol);
                 if (toTarget == 0) return null;
                 if (toTarget > 0 && utilBuy != null)
@@ -2116,9 +2112,13 @@ namespace QuantConnect.Algorithm.CSharp.Core
                 // Pick only the n best orders because othrewise too risky
                 signalByUnderlying = signalByUnderlying.Take(Cfg.MaxDesiredOrders);
 
-                // Ignore signal where there is already an active order ticket.
+                // Keep the signal in the cancel pass above, but never submit a duplicate: skip a
+                // symbol that has a live ticket, and one that has an order in the transaction
+                // handler (restored from the broker, so never registered by StoreOrderTicket).
                 IEnumerable<Symbol> remainingLiveSymbols = liveTickets.Select(t => t.Symbol);
-                signalByUnderlying = signalByUnderlying.Where(s => !remainingLiveSymbols.Contains(s.Symbol));
+                signalByUnderlying = signalByUnderlying.Where(s =>
+                    !remainingLiveSymbols.Contains(s.Symbol) &&
+                    !Transactions.GetOpenOrders(s.Symbol).Any()).ToList();
 
                 signalByUnderlying = AssignOCAGroups(signalByUnderlying, remainingLiveTickets);
 
@@ -3219,7 +3219,7 @@ namespace QuantConnect.Algorithm.CSharp.Core
             else if (TargetHoldings.ContainsKey(symbol))
             {
                 absQuantity = Math.Abs(QuantityToTargetHolding(symbol));
-                // respect delta. Only up to 100 deltaUSD per 1% of stock price.
+                // respect delta: only up to MaxDelta100BpUSDSignalQuantity deltaUSD per 1% of stock price.
                 var ocw = OptionContractWrap.E(this, (Option)Securities[symbol], Time.Date);
                 double delta1PcUsd = ocw.DeltaXBpUSD(MidIVSsviRisk(symbol), 100);  // Ideally replace 100BP (1% move) with a underlying volatility derived metric
                 double maxDeltaUsd = Cfg.MaxDelta100BpUSDSignalQuantity.TryGetValue(Underlying(symbol), out maxDeltaUsd) ? maxDeltaUsd : Cfg.MaxDelta100BpUSDSignalQuantity[CfgDefault];
