@@ -36,7 +36,12 @@ namespace QuantConnect.Orders.OptionExercise
             var underlying = option.Underlying;
             var utcTime = option.LocalTime.ConvertToUtc(option.Exchange.TimeZone);
 
-            var inTheMoney = option.IsAutoExercised(underlying.Close);
+            // ITM on the live price: a tick-fed cache only ever updates Price, never Close
+            // (SecurityCache.AddData sets Close from IBar only), so Security.Close can hand back a
+            // stale bar close and invert the test — every put auto-exercised, every call left to
+            // expire. On bar data Price == last bar close, so this changes nothing there.
+            var underlyingPrice = underlying.Price != 0 ? underlying.Price : underlying.Close;
+            var inTheMoney = option.IsAutoExercised(underlyingPrice);
             var isAssignment = inTheMoney && option.Holdings.IsShort;
 
             yield return new OrderEvent(
