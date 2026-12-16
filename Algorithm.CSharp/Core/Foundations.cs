@@ -628,6 +628,8 @@ namespace QuantConnect.Algorithm.CSharp.Core
                 }
             }
 
+            UpdateFillRaceState(slice);
+
             if (IsWarmingUp) return;
             PerfReprices = PerfSweeps = PerfUtilities = PerfSignals = 0;
             long perfBody = Cfg.PerfProfile ? Stopwatch.GetTimestamp() : 0;

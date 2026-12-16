@@ -110,10 +110,18 @@ namespace QuantConnect.Algorithm.CSharp.Core
         /// <summary>
         /// PRICING for equity hedges: 0-Agressive (touch, pay the spread), 1-MidPrice, 2-Passive (one
         /// tick inside, earn the spread), 3-MicroPrice (size-weighted mid; starts there and only ever
-        /// ratchets toward the touch as the quote updates, never more passive). Per underlying, "_"
-        /// is the default.
+        /// ratchets toward the touch as the quote updates, never more passive), 4-FillRace (GBT model
+        /// scores each passive spread level; crosses the touch only if no passive level beats it).
+        /// Per underlying, "_" is the default.
         /// </summary>
         public Dictionary<string, int> EquityHedgePricingMode { get; set; }
+
+        /// <summary>
+        /// Directory holding the exported FillRace model artifact (artifact.json + *_trees.json +
+        /// *_meta.json). Used only by EquityHedgePricingMode 4; when empty the algorithm falls back
+        /// to the FILL_RACE_MODEL_DIR environment variable and then to MicroPrice.
+        /// </summary>
+        public string EquityHedgeFillRaceModelDir { get; set; } = "";
 
         /// <summary>
         /// Theta-capture fill cap, as a FRACTION OF THE QUOTED SPREAD: how far past the solver's

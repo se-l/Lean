@@ -78,8 +78,8 @@ namespace QuantConnect.Algorithm.CSharp.Core
                 }
                 else
                 {
-                    security.SetFillModel(FillModelThetaTest.FromConfig(_algo));
-                    _algo.Log($"SecurityInitializer.Initialize FillModelThetaTest: {symbol}.");
+                    security.SetFillModel(new FillModelMine());
+                    _algo.Log($"SecurityInitializer.Initialize FillModelMine: {symbol}.");
                 }
             }
             else if(!_algo.LiveMode)

@@ -256,8 +256,16 @@
   // 3-ImpliedVolatilitySSVI; 4-MvDelta (sticky + skew - the hedge target).
   "EquityHedgeMode": { "_": 4 },
   // PRICING: 0-Agressive (pay the spread); 1-Mid; 2-Passive (one tick inside);
-  // 3-MicroPrice (size-weighted mid, ratcheted toward the touch and never more passive).
-  "EquityHedgePricingMode": { "_": 3 },
+  // 3-MicroPrice (size-weighted mid, ratcheted toward the touch and never more passive);
+  // 4-FillRace (GBT model scores each passive level; set EquityHedgeFillRaceModelDir or the
+  //   FILL_RACE_MODEL_DIR env var; falls back to MicroPrice if no model is configured).
+  // Toggle without a rebuild: keep "_" at 3 and add a per-ticker override (e.g. "CRWD": 4),
+  // or set "_" to 4 for every underlying. Per-underlying keys override the "_" default.
+  "EquityHedgePricingMode": { "_": 4 },
+  // Directory containing FillRace artifact.json + fill/cost/fallback trees + metas ("" = use env).
+  // Served through the existing dev_trade bind (`/home/seb/rclone/s3-trade` on host -> `/mnt/trade`
+  // in dev containers, same path cached by rclone on vultr1); train/publish through Fino.Storage.
+  "EquityHedgeFillRaceModelDir": "/mnt/trade/models/fill_race/model_optfill_equity_h5",
   // Band shape for the delta hedge: "intercept" (20 + |Gamma|) or "gamma" (expected delta drift over
   // HedgeBandHorizonMinutes). Beta = fraction of the band the hedge lands on (1 = edge, 0.5 = half way
   // back to flat). Beta < 1 is the hysteresis that stops the next tick breaching again.
@@ -276,8 +284,8 @@
   "OrderPlacement": { "_": "sweep" },
   "TestPlacementBuySpreadFraction": 0.6,
   "TestPlacementSellSpreadFraction": 0.4,
-  // Option fill model in backtests: "theta-test"
-  "FillModelMode": "theta-test",
+  // Option fill model in backtests: "theta-test" to enforce fill at mid. "" to use FillModelMine.
+  "FillModelMode": "",
   "FillDelaySeconds": 30,
   "FillSpreadExponent": 1,
   // Full greek snapshot for PnL attribution (vanna/volga/decays/speed); false keeps it to the mask.

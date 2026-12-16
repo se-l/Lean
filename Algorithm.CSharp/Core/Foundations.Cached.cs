@@ -371,6 +371,9 @@ namespace QuantConnect.Algorithm.CSharp.Core
             // the resting ticket price is the high-water mark (buy) / low-water mark (sell), so a
             // quote moving away never relaxes an order that already became more aggressive.
             MicroPrice,
+            // Learned execution model (FillRace): all passive levels are scored by a GBT ensemble
+            // and the cheapest expected-cost level is chosen, or the touch is crossed if none beats it.
+            FillRace,
         }
 
         /// <summary>
@@ -403,7 +406,7 @@ namespace QuantConnect.Algorithm.CSharp.Core
             // LimitOrderUpdateBeforeMarketOrderConversion times, which made every chased hedge the most
             // expensive fill we do. Crossing is kept only for spreads so tight that a mid price is not
             // representable; an explicitly configured Agressive (or Mid) is never downgraded.
-            if (isTinySpread && mode != EquityHedgeMode.MicroPrice)
+            if (isTinySpread && mode != EquityHedgeMode.MicroPrice && mode != EquityHedgeMode.FillRace)
             {
                 mode = EquityHedgeMode.Agressive;
             }
@@ -432,6 +435,8 @@ namespace QuantConnect.Algorithm.CSharp.Core
                         // touch. The ticket price is the ratchet, so an update only ever crosses
                         // more of the spread, never gives back a tick it already paid.
                         (EquityHedgeMode.MicroPrice, _) => EquityHedgeMicroPriceLimit(equity, direction, ticket),
+
+                        (EquityHedgeMode.FillRace, _) => EquityHedgeFillRaceLimit(equity, direction, ticket),
 
                         _ => MidPrice(equity.Symbol)  // During Simulation, above is good. During real trading, high-delta options appear to be typically filled just before a small jump in the opposite direction. Bad.
                     };

@@ -91,12 +91,21 @@ namespace QuantConnect.Algorithm.CSharp.Core.RealityModeling
             // i.e. a mean wait of ~30 seconds, and a faster fill the deeper the order is in the spread.
             double lambda = Math.Pow(crossed, _spreadExponent) / _delaySeconds;
             double pFill = 1d - Math.Exp(-lambda);
-            var random = new Random(HashCode.Combine(order.Id, fill.UtcTime.Ticks));
-            if (random.NextDouble() < pFill)
+            // Stable seed (NOT HashCode.Combine, whose seed is randomized per process in .NET).
+            // Same order id + quote time must reproduce the same draw across reruns.
+            unchecked
             {
-                fill.Status = OrderStatus.Filled;
-                fill.FillPrice = (bid + ask) / 2;//price;  // enforce mid
-                fill.FillQuantity = quantity;
+                uint h = (uint)order.Id * 2654435761u;
+                long ticks = fill.UtcTime.Ticks;
+                h ^= (uint)(ticks & 0xFFFFFFFFL) * 2246822519u;
+                h ^= (uint)(ticks >> 32) * 3266489917u;
+                var random = new Random((int)h);
+                if (random.NextDouble() < pFill)
+                {
+                    fill.Status = OrderStatus.Filled;
+                    fill.FillPrice = (bid + ask) / 2;//price;  // enforce mid
+                    fill.FillQuantity = quantity;
+                }
             }
 
             return fill;
