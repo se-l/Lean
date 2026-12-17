@@ -30,6 +30,7 @@ using QuantConnect.Securities.Equity;
 using QuantConnect.Securities.Option;
 using QuantConnect.Util;
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
@@ -59,6 +60,15 @@ namespace QuantConnect.Algorithm.CSharp.Earnings
 
         /// <summary>Last automatic recovery request per underlying (algorithm time).</summary>
         private readonly Dictionary<Symbol, DateTime> _lastTargetPortfolioRecoveryRequest = new();
+
+        /// <summary>
+        /// Spot (from the request's own market data snapshot) of each sent TargetPortfolio request,
+        /// keyed by underlying ticker and the request timestamp the response echoes. Used to anchor
+        /// the UnderlyingMovedX2RequestTargetPortfolio jump on the spot the book was requested at;
+        /// also the fallback when the response does not carry a spot (older mind build, or a cached
+        /// pre-spot payload).
+        /// </summary>
+        private readonly ConcurrentDictionary<(string Underlying, string Ts), decimal> _targetPortfolioRequestSpot = new();
 
         /// <summary>
         /// Run identity for telemetry. Shape: <utc trigger stamp>-<container>-<underlyings>-<start>-<hex>./// <summary>
@@ -205,13 +215,19 @@ namespace QuantConnect.Algorithm.CSharp.Earnings
                 
                 if (false && IsPreparingEarningsRelease(equity.Symbol) || Cfg.ThetaProfileEnabled)
                 {
-                    decimal rate = Cfg.UnderlyingMovedX2RequestTargetPortfolio.TryGetValue(equity.Symbol, out rate) ? rate : Cfg.UnderlyingMovedX2RequestTargetPortfolio[CfgDefault];
-                    UnderlyingMovedX[(equity.Symbol, rate)].UnderlyingMovedXEvent +=
-                        (object sender, Symbol underlying) =>
-                        {
-                            Log($"{Time} UnderlyingMovedX: {underlying} {rate} event fired: FetchTargetPortfolios({underlying})");
-                            RequestTargetPortfolios(underlying, scheduled: true);
-                        };
+                    if (TargetPortfolioMoveTriggers.TryGetValue(equity.Symbol, out TargetPortfolioMoveTrigger moveTrigger))
+                    {
+                        moveTrigger.TargetPortfolioMoveEvent +=
+                            (object sender, Symbol underlying) =>
+                            {
+                                Log($"{Time} UnderlyingMovedX2RequestTargetPortfolio: {underlying} {moveTrigger.ChangeToAlert} event fired: FetchTargetPortfolios({underlying}) anchor={moveTrigger.ReferencePrice:0.00##}");
+                                RequestTargetPortfolios(underlying, scheduled: true);
+                            };
+                    }
+                    else
+                    {
+                        Error($"{Time} InitializeAlgo: no TargetPortfolioMoveTrigger registered for {equity.Symbol} — target-portfolio jump trigger disabled.");
+                    }
                 }
                 if (IsPreparingEarningsRelease(equity.Symbol))
                 {
@@ -820,6 +836,13 @@ namespace QuantConnect.Algorithm.CSharp.Earnings
 
             Symbol underlying = Securities[underlyingTicker].Symbol;
 
+            // Anchor the UnderlyingMovedX2RequestTargetPortfolio jump on the spot this response's
+            // request was made at (null until the first answer arrives).
+            if (e.ResponseTargetPortfolios.IsLastTransmission)
+            {
+                SetTargetPortfolioSpotAnchor(underlying, e.ResponseTargetPortfolios);
+            }
+
             // Every contract this response names goes into the Symbol cache BEFORE any filter reads it.
             // The response is strings only, and an unresolved string is what sent the lookup into
             // SymbolCache's SID-parse fallback (see ResolveOptionContract) — that path both spams an
@@ -1395,6 +1418,16 @@ namespace QuantConnect.Algorithm.CSharp.Earnings
                     return;
                 }
 
+                // The spot this request is made at rides the request snapshot and is remembered
+                // against the request timestamp: the response echoes ts and (newer mind builds)
+                // also spot, and OnResponseTargetPortfolios sets the jump anchor from it.
+                MarketDataSnapByUnderlyingPb requestSnap = GetMarketDataSnapUnderlyingOnly(underlying);
+                requestTargetPortfolios.MarketDataSnaps.Add(requestSnap);
+                if (float.IsFinite(requestSnap.UnderlyingPrice) && requestSnap.UnderlyingPrice > 0)
+                {
+                    _targetPortfolioRequestSpot[(underlying.Value, requestTargetPortfolios.Ts)] = (decimal)requestSnap.UnderlyingPrice;
+                }
+
                 Log($"{Time} RequestTargetPortfolios: {underlying} sending {requestTargetPortfolios.Params.Count} surface " +
                     $"params, force={force}.");
                 _ = rMQClient.SendMessageAsync(requestTargetPortfolios);
@@ -1808,6 +1841,58 @@ namespace QuantConnect.Algorithm.CSharp.Earnings
             Cfg.RequestTargetPortfolioOnMinAfterOpen.TryGetValue(underlying, out List<int> mins)
                 ? mins
                 : Cfg.RequestTargetPortfolioOnMinAfterOpen[CfgDefault];
+
+        /// <summary>
+        /// Sets the target-portfolio jump anchor from a response's spot (echo of the request's
+        /// snapshot spot), falling back to the spot remembered when the request was sent. The
+        /// anchor is what the 3% UnderlyingMovedX2RequestTargetPortfolio trigger measures from.
+        /// </summary>
+        private void SetTargetPortfolioSpotAnchor(Symbol underlying, ResponseTargetPortfoliosPb response)
+        {
+            try
+            {
+                decimal spot = 0;
+                double protoSpot = response.Spot;
+                if (double.IsFinite(protoSpot) && protoSpot > 0)
+                {
+                    spot = (decimal)protoSpot;
+                }
+                else
+                {
+                    // Older mind builds do not echo the spot: recover it from the snapshot sent
+                    // with the request, matched on the echoed request timestamp.
+                    _targetPortfolioRequestSpot.TryRemove((underlying.Value, response.Ts), out spot);
+                }
+                // The response answers this underlying's request; drop any other remembered spots
+                // (dropped / expired requests that will never be answered).
+                foreach (var key in _targetPortfolioRequestSpot.Keys
+                             .Where(k => k.Underlying == underlying.Value)
+                             .ToList())
+                {
+                    _targetPortfolioRequestSpot.TryRemove(key, out _);
+                }
+
+                if (spot <= 0)
+                {
+                    Log($"{Time} SetTargetPortfolioSpotAnchor: {underlying} response ts={response.Ts} carries no spot and no matching request spot — anchor unchanged.");
+                    return;
+                }
+
+                if (TargetPortfolioMoveTriggers.TryGetValue(underlying, out TargetPortfolioMoveTrigger trigger))
+                {
+                    trigger.SetAnchor(spot);
+                    Log($"{Time} SetTargetPortfolioSpotAnchor: {underlying} anchor={spot:0.00##} rate={trigger.ChangeToAlert} requestTs={response.Ts}.");
+                }
+                else
+                {
+                    Log($"{Time} SetTargetPortfolioSpotAnchor: {underlying} no TargetPortfolioMoveTrigger registered — anchor not set.");
+                }
+            }
+            catch (Exception ex)
+            {
+                Error($"{Time} SetTargetPortfolioSpotAnchor: {underlying}. {ex.Message}.");
+            }
+        }
 
         /// <summary>
         /// Restart recovery for the target portfolio. Lean does not replay a daily event whose time

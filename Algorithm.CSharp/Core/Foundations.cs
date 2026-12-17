@@ -138,6 +138,12 @@ namespace QuantConnect.Algorithm.CSharp.Core
         public RiskScenarioHandler RiskScenarioHandler;
         
         public Dictionary<(Symbol, decimal), UnderlyingMovedX> UnderlyingMovedX = new();
+        /// <summary>
+        /// Per-underlying trigger for UnderlyingMovedX2RequestTargetPortfolio: anchored on the spot
+        /// of the last requested TargetPortfolio and fed the 1-second quote-bar mid (separate from
+        /// UnderlyingMovedX so only this instance uses the response anchor and mid feed).
+        /// </summary>
+        public Dictionary<Symbol, TargetPortfolioMoveTrigger> TargetPortfolioMoveTriggers = new();
         public Dictionary<Equity, HashSet<MarketRegime>> ActiveRegimes = new();
         public ConcurrentDictionary<Symbol, List<PositionSnap>> PositionSnaps = new();
         public ConcurrentDictionary<Symbol, DateTime> LastSSVICalibrationRequestTime = new();

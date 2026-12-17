@@ -70,4 +70,8 @@ message ResponseTargetPortfoliosPb {
   ProfilePb profile = 6;
   // Echo of the stress method used for the nested stress results.
   StressTestMethodPb stress_test_method = 7;
+  // Spot price at which the portfolio was requested: the request's market_data_snaps
+  // underlying_price when supplied, else the handler's own snapshot spot. Lean anchors the
+  // UnderlyingMovedX2RequestTargetPortfolio recalibration jump on this.
+  double spot = 8;
 }

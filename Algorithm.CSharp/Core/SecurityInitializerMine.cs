@@ -162,12 +162,25 @@ namespace QuantConnect.Algorithm.CSharp.Core
                 // Move rates the theta profile can request via UnderlyingMovedX2RequestTargetPortfolio.
                 // A rate that is not registered here throws KeyNotFoundException during InitializeAlgo
                 // (`UnderlyingMovedX[(equity.Symbol, rate)]`), so keep this list in step with the config.
+                // These generic instances keep the trade-bar anchor; the target-portfolio jump has
+                // its own response-anchored, quote-mid-fed trigger below.
                 foreach (var r in new[] { 0.001m, 0.002m, 0.005m, 0.04m, 0.05m })
                 {
                     _algo.UnderlyingMovedX[(symbol, r)] = new(equity, r);
                     _algo.RegisterIndicator(symbol, _algo.UnderlyingMovedX[(symbol, r)],
                         _algo.TradeBarConsolidators[symbol], (IBaseData b) => ((TradeBar)b)?.Close ?? 0);
                 }
+
+                // UnderlyingMovedX2RequestTargetPortfolio jump: anchored on the spot of the last
+                // requested TargetPortfolio (set from the response, starts null) and evaluated on
+                // the 1-second quote-bar mid rather than the trade-bar close, so a lone extreme
+                // trade print cannot fire it.
+                decimal targetPortfolioMoveRate = _algo.Cfg.UnderlyingMovedX2RequestTargetPortfolio.TryGetValue(symbol, out decimal tpRate)
+                    ? tpRate
+                    : _algo.Cfg.UnderlyingMovedX2RequestTargetPortfolio[CfgDefault];
+                _algo.TargetPortfolioMoveTriggers[symbol] = new TargetPortfolioMoveTrigger(equity, targetPortfolioMoveRate);
+                _algo.RegisterIndicator(symbol, _algo.TargetPortfolioMoveTriggers[symbol],
+                    _algo.QuoteBarConsolidators[symbol], (IBaseData b) => ((QuoteBar)b)?.Close ?? 0);
 
                 //_algo.ConsecutiveTicksTrend[symbol] = new(equity);
                 //_algo.RegisterIndicator(symbol, _algo.ConsecutiveTicksTrend[symbol], _algo.QuoteBarConsolidators[symbol], (IBaseData b) => (((QuoteBar)b).Bid.Close + ((QuoteBar)b).Ask.Close) / 2);
