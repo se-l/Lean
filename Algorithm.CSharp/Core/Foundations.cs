@@ -2759,19 +2759,33 @@ namespace QuantConnect.Algorithm.CSharp.Core
 
         public void UpdateLimitPrice(Symbol symbol)
         {
+            if (symbol == null) return;
+            switch (symbol.SecurityType)
+            {
+                case SecurityType.Option:
+                    UpdateLimitPrice(Securities[symbol] as Option);
+                    break;
+                case SecurityType.Equity:
+                    UpdateLimitPrice(Securities[symbol] as Equity);
+                    break;
+            }
+        }
+
+        public void UpdateLimitPrice(Option security)
+        {
             PerfReprices++;
-            if (!orderTickets.ContainsKey(symbol))
+            if (security == null || !orderTickets.ContainsKey(security.Symbol)) return;
+            if (!security.Symbol.IsCanonical())
             {
-                return;
+                UpdateLimitOrder(security);
             }
-            if (symbol.SecurityType == SecurityType.Option && !symbol.IsCanonical())
-            {
-                UpdateLimitOrder(Securities[symbol] as Option);
-            }
-            else if (symbol.SecurityType == SecurityType.Equity)
-            {
-                UpdateLimitOrder(Securities[symbol] as Equity);
-            }
+        }
+        
+        public void UpdateLimitPrice(Equity security)
+        {
+            PerfReprices++;
+            if (security == null || !orderTickets.ContainsKey(security.Symbol)) return;
+            UpdateLimitOrder(security);
         }
 
         /// <summary>

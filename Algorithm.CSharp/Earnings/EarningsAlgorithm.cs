@@ -291,21 +291,16 @@ namespace QuantConnect.Algorithm.CSharp.Earnings
 
             if (IsWarmingUp) return;
 
-            // Run task queue
-            UpdateSweepRatios();
+            // Reprice live sweep orders from the clock (mutation, throttled per equity inside).
+            RepriceSweepOrders();
         }
 
-        private void UpdateSweepRatios()
+        private void RepriceSweepOrders()
         {
             foreach (string s in Cfg.Ticker)
             {
                 Equity equity = ToEquity(Securities[s].Symbol);
-                if (RiskScenarioHandler.ShouldUpdateSweepOrders(equity))
-                {
-                    Log($"{Time} UpdateSweepRatios(): Schedule RunSignals {equity.Symbol}");
-                    Schedule.On(DateRules.Today, TimeRules.At(Time.TimeOfDay + TimeSpan.FromSeconds(1)),
-                        () => RunSignals(equity.Symbol));
-                }
+                RiskScenarioHandler.RepriceLaggingSweepOrders(equity);
             }
         }
 
@@ -961,7 +956,7 @@ namespace QuantConnect.Algorithm.CSharp.Earnings
                 SetEquiUtilitySweeperFromTargetPortfolios(sweptPortfolios, underlying);
             }
 
-            Log($"{Time} UpdateSweepRatios(): Schedule RunSignals {underlying}");
+            Log($"{Time} OnResponseTargetPortfolios(): Schedule RunSignals {underlying}");
             Schedule.On(DateRules.Today, TimeRules.At(Time.TimeOfDay + TimeSpan.FromSeconds(1)),
                 () => RunSignals(underlying));
         }

@@ -80,8 +80,8 @@ namespace QuantConnect.Algorithm.CSharp.Core.Pricing
         private readonly ConcurrentDictionary<(Symbol, DateTime), double> _vegaByBar = new();
 
         // Two throttles for the sweep's diagnostics: one line per contract per minute saying WHY a
-        // sweep IV is missing, and one sweep-refresh trigger per equity per minute (the gate runs on
-        // every slice, and the run it triggers costs a full RunSignals pass).
+        // sweep IV is missing, and one reprice pass per equity per minute (the gate runs on every
+        // slice; a pass only pays one GetQuote per lagging ticket instead of a full RunSignals pass).
         // Vega-linear sweep pricing trial: how often the approximation runs, how often it asks for a
         // limit update, and how often the exact NPV agreed (TP) or not (FP). Logged every 15 minutes by
         // the risk schedule so the ratio can be judged on real flow before the exact NPV is dropped.
@@ -613,22 +613,23 @@ namespace QuantConnect.Algorithm.CSharp.Core.Pricing
         }
 
         /// <summary>
-        /// True when a live option ticket on this equity has not caught up with its sweep target, i.e.
-        /// the quantity/utility view deserves a RunSignals refresh.
+        /// Reprices live option tickets whose limit sits more passively than the current sweep curve
+        /// price by more than two ticks. This mutates order tickets: each lagging ticket goes through
+        /// UpdateLimitPrice, the same quote-driven reprice path, so it gets the current sweep curve,
+        /// BBO/tick handling, quantity update and AlreadyPricedThisSlice guard.
         ///
-        /// Two defects fixed here: it only ever looked at BestOrder - a different contract AND often a
-        /// different direction from the one actually trading - so a sell swept on a book whose best
-        /// scenario was a buy could never trigger it; and it ran on every slice without a rate limit,
-        /// while what it triggers costs a full GetDesiredOrders pass. The limit price itself no longer
-        /// depends on this gate: UpdateLimitPrice re-prices the ticket from the sweep curve on every
-        /// quote.
+        /// The old gate only scheduled RunSignals, which could never reprice a live ticket because
+        /// HandleDesiredOrders skips symbols that already have one. The scan still looks at every
+        /// LiveOptionTicket (not BestOrder, which was often a different contract or direction) and is
+        /// throttled to one pass per equity per minute; Materialized so a Cancel inside the reprice
+        /// cannot change the enumeration.
         /// </summary>
-        public bool ShouldUpdateSweepOrders(Equity equity)
+        public void RepriceLaggingSweepOrders(Equity equity)
         {
-            if (equity == null) return false;
-            if (_lastSweepRefresh.TryGetValue(equity, out DateTime lastRefresh) && _algo.Time - lastRefresh < SweepRefreshPeriod) return false;
+            if (equity == null) return;
+            if (_lastSweepRefresh.TryGetValue(equity, out DateTime lastRefresh) && _algo.Time - lastRefresh < SweepRefreshPeriod) return;
 
-            foreach ((Option option, OrderTicket ticket) in LiveOptionTickets(equity))
+            foreach ((Option option, OrderTicket ticket) in LiveOptionTickets(equity).ToList())
             {
                 OrderDirection direction = Num2Direction(ticket.Quantity);
                 decimal? sweepPrice = SweepPriceNow(option, direction);
@@ -649,10 +650,9 @@ namespace QuantConnect.Algorithm.CSharp.Core.Pricing
 
                 _lastSweepRefresh[equity] = _algo.Time;
                 double ratio = _sweeps.TryGetValue((option.Symbol, direction), out SweepState state) ? ElapsedRatio(state) : 0;
-                _algo.Log($"{_algo.Time} RiskScenarioHandler.ShouldUpdateSweepOrders(): Yes. Symbol={option.Symbol.Value}, direction={direction}, ticketLimit={limitPrice}, sweepPrice={(decimal)sweepPrice:0.0000}, lag={lag:0.0000}, tolerance={tolerance}, elapsedRatio={ratio:0.000}, bid={option.BidPrice}, ask={option.AskPrice}");
-                return true;
+                _algo.Log($"{_algo.Time} RiskScenarioHandler.RepriceLaggingSweepOrders(): lagging. Symbol={option.Symbol.Value}, direction={direction}, ticketLimit={limitPrice}, sweepPrice={(decimal)sweepPrice:0.0000}, lag={lag:0.0000}, tolerance={tolerance}, elapsedRatio={ratio:0.000}, bid={option.BidPrice}, ask={option.AskPrice}");
+                _algo.UpdateLimitPrice(option);
             }
-            return false;
         }
 
         /// <summary>
