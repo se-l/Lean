@@ -63,10 +63,12 @@ namespace QuantConnect.Algorithm.CSharp.Core
 
         /// <summary>
         /// Install one surface for consumers: the single entry point for slice rows, the history seed
-        /// and live calibration responses.
+        /// and live calibration responses. <paramref name="eventTime"/> is the surface's own ET snapshot
+        /// time (falls back to the algorithm clock); the first-surface-of-day hedge uses it to tell a
+        /// post-open fit from a pre-open calibration or the previous session's seed.
         /// </summary>
         public void ApplySurface(Equity equity, SSVIParamsDictionary parameters, string source, bool raw,
-                                 bool execution = true, bool risk = true)
+                                 bool execution = true, bool risk = true, DateTime? eventTime = null)
         {
             if (equity == null || parameters == null || parameters.Count == 0)
             {
@@ -94,6 +96,16 @@ namespace QuantConnect.Algorithm.CSharp.Core
             // path filled it. Fired ONCE per row: the two stores hold identical params until the risk id
             // differs, and a double event would publish the scenario twice.
             OnSurfaceUpdated(updated, new IVSurfaceSSVIOnUpdateEventArgs<SSVIParamsDictionary>(parameters, equity));
+
+            // First-surface-of-day hedge: only a RISK-surface install arms it, and only when the
+            // surface's own ET snapshot is at/after today's regular open — pre-open fits, pre-market
+            // calibrations and the previous session's seed are dropped here. This entry point also
+            // runs on the live stream / calibration-RPC threads, so the hedge itself is deferred to
+            // the algorithm thread (OnDataCore → ProcessPendingFirstSurfaceHedge).
+            if (risk && !IsWarmingUp && (eventTime ?? Time) >= GetCurrentMarketOpen(equity.Symbol))
+            {
+                _pendingFirstSurfaceHedge[equity.Symbol] = true;
+            }
         }
 
         /// <summary>
