@@ -202,6 +202,12 @@ namespace QuantConnect.Algorithm.CSharp.Core
                 { "PriceUnderlying", $"{MidPrice(Underlying(_sym))}" },
             };
                 var d2 = PfRisk.ToDict(_sym).ToDictionary(x => x.Key, x => Math.Round(x.Value, 3).ToString());
+                // Both hedge-band shapes side by side, regardless of which one gates: lets intercept vs
+                // gamma be compared from the periodic RISK log without switching the live config.
+                Symbol bandUnderlying = Underlying(_sym);
+                d2["HedgeBandMode"] = Cfg.HedgeBandModeFor(bandUnderlying.Value).ToString();
+                d2["HedgeBandIntercept"] = Math.Round(GammaBandThreshold(bandUnderlying, HedgeBandShape.Intercept), 2).ToString();
+                d2["HedgeBandGamma"] = Math.Round(GammaBandThreshold(bandUnderlying, HedgeBandShape.Gamma), 2).ToString();
                 // Attribution next to the level, so the two can be compared directly: PnLTheta is the
                 // theta P&L accumulated over the interval since the previous snapshot, ThetaTotal is
                 // dollars per calendar day. PnLTheta should be ~ ThetaTotal * dT_days; a 100x or 365x
