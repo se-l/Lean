@@ -219,6 +219,21 @@ namespace QuantConnect.Algorithm.CSharp.Core
         public ConcurrentDictionary<Option, double> PresumedFillIV = new();
         public Dictionary<Symbol, DateTime> CurrentMarketOpen = new();
         public Dictionary<Symbol, DateTime> NextMarketClose = new();
+
+        /// <summary>
+        /// Per underlying: whether the first post-open surface of the day has already triggered the
+        /// first-surface delta hedge callback (<see cref="HedgeDeltaFlatFirstSurface"/>). Reset at
+        /// midnight in <see cref="ClearNextMarketOpenClose"/>, so each session hedges at most once
+        /// per underlying.
+        /// </summary>
+        public Dictionary<Symbol, bool> FirstSurfaceOfDayHedgeTriggered = new();
+
+        /// <summary>
+        /// Per underlying: a post-open surface was installed and the first-surface hedge still has to
+        /// run on the algorithm thread (OnDataCore). ApplySurface also runs on the live stream and
+        /// calibration-RPC threads, so the hedge itself is never submitted from there.
+        /// </summary>
+        private readonly ConcurrentDictionary<Symbol, bool> _pendingFirstSurfaceHedge = new();
         public Dictionary<Symbol, RequestContractsHandler> RequestContractsHandlers = new();
         public Dictionary<Symbol, Func<QuoteRequest<Option>, decimal>> PricingStrategy = new();
         
@@ -401,14 +416,6 @@ namespace QuantConnect.Algorithm.CSharp.Core
             // Before EOD - stop trading & overnight hedge
             Schedule.On("CancelOpenOptionTickets", DateRules.EveryDay(symbolSubscribed), TimeRules.At(mmWindow.End), CancelOpenOptionTickets);  // Stop MM
             Schedule.On("HedgeDeltaFlat", DateRules.EveryDay(symbolSubscribed), TimeRules.BeforeMarketClose(symbolSubscribed, Cfg.MinutesBeforeMarketCloseHedgeDeltaFlat), HedgeDeltaFlat);
-            // Same hedge once pre-market, before the opening auction can move the book: the overnight
-            // gap lands on whatever delta the close left behind, and the first in-session hedge is
-            // otherwise blocked until 09:30 by the IsMyMarketOpen guard. Config value 0 disables it.
-            if (Cfg.MinutesBeforeMarketOpenHedgeDeltaFlat > 0)
-            {
-                Schedule.On("HedgeDeltaFlatPreMarket", DateRules.EveryDay(symbolSubscribed),
-                    TimeRules.BeforeMarketOpen(symbolSubscribed, Cfg.MinutesBeforeMarketOpenHedgeDeltaFlat), HedgeDeltaFlatPreMarket);
-            }
             Schedule.On("OnMarketClose", DateRules.EveryDay(symbolSubscribed), TimeRules.BeforeMarketClose(symbolSubscribed), OnMarketClose);  // just some logging & cache clearing
 
             // Logging events
@@ -514,6 +521,8 @@ namespace QuantConnect.Algorithm.CSharp.Core
         {
             CurrentMarketOpen.Clear();
             NextMarketClose.Clear();
+            FirstSurfaceOfDayHedgeTriggered.Clear();
+            _pendingFirstSurfaceHedge.Clear();
             Log($"{Time} ClearNextMarketOpenClose");
         }
         
@@ -625,8 +634,10 @@ namespace QuantConnect.Algorithm.CSharp.Core
                         continue;
                     }
 
-                    // One entry point for every surface
-                    ApplySurface(surfaceEquity, ToSsviParamsDictionary(surface), "slice", surface.IsRaw, forExecution, forRisk);
+                    // One entry point for every surface. The snapshot time (ET) is what the
+                    // first-surface-of-day hedge gates on.
+                    ApplySurface(surfaceEquity, ToSsviParamsDictionary(surface), "slice", surface.IsRaw, forExecution, forRisk,
+                        surface.TimeSnap);
                     Log($"{Time} OnData: SurfaceSSVI {surface.SurfaceId} kind={surface.Kind} {surface.Status} " +
                         $"snap={surface.TimeSnap:HH:mm:ss} available={surface.AvailableTime:HH:mm:ss} " +
                         $"tenors={surface.Tenors.Count} spot={surface.Value} -> {surfaceEquity.Symbol} " +
@@ -637,6 +648,11 @@ namespace QuantConnect.Algorithm.CSharp.Core
             UpdateFillRaceState(slice);
 
             if (IsWarmingUp) return;
+
+            // A surface may have arrived off the algorithm thread (live stream / calibration RPC);
+            // evaluate the first post-open one here, where orders can be submitted.
+            ProcessPendingFirstSurfaceHedge();
+
             PerfReprices = PerfSweeps = PerfUtilities = PerfSignals = 0;
             long perfBody = Cfg.PerfProfile ? Stopwatch.GetTimestamp() : 0;
             long perfMark = perfBody;
@@ -1109,60 +1125,87 @@ namespace QuantConnect.Algorithm.CSharp.Core
         }
 
         /// <summary>
-        /// Minutes before the open at which hedging becomes permitted. Negative because
-        /// <see cref="IsMyMarketOpen"/> tests `Time &gt;= currentMarketOpen + offset`.
+        /// First-surface-of-day delta hedge: runs once per underlying and session, when the first SSVI
+        /// risk surface whose snapshot falls inside the regular session has been applied (see
+        /// <see cref="ApplySurface"/> → <see cref="ProcessPendingFirstSurfaceHedge"/> → here). Reuses
+        /// the in-session hedge funnel — PfRisk delta → share band → ExecuteHedge → EquityHedgeQuantity —
+        /// with its own trigger band expressed in SHARES (Cfg.FirstSurfaceHedgeDeltaBandShares, default
+        /// 3) and a hedge straight back to delta 0.
         /// </summary>
-        private TimeSpan HedgeOpenOffset => TimeSpan.FromMinutes(-Cfg.MinutesBeforeMarketOpenHedgeDeltaFlat);
-
-        /// <summary>
-        /// The pre-market delta hedge (09:15 with the default config). Everything about the sizing is
-        /// the in-session path — <see cref="HedgeOptionWithUnderlying"/> → PfRisk → per-contract delta
-        /// off the risk SSVI surface — which is exactly why it can run with no option quotes: the
-        /// surface is T-1's fit and the spot is the live pre-market equity mid.
-        ///
-        /// What it needs on top of the in-session hedge is proof in the log: a hedge taken on a stale
-        /// surface at an unquoted book must be visible, so report the spot and how many held contracts
-        /// the surface could actually price (unpriced ones fall back to intrinsic and contribute a
-        /// delta that is intrinsic-only — fine, but it must be counted, not guessed).
-        /// </summary>
-        public void HedgeDeltaFlatPreMarket()
+        public void HedgeDeltaFlatFirstSurface(Symbol symbol)
         {
             if (IsWarmingUp) return;
 
-            foreach (Symbol symbol in ticker.Select(tickerStr => Securities[tickerStr].Symbol))
+            Symbol underlying = Underlying(symbol);
+            if (!HasSsviSurface(underlying, out string reason))
             {
-                if (!IsMyMarketOpen(symbol, HedgeOpenOffset))
-                {
-                    Log($"{Time} HedgeDeltaFlatPreMarket: {symbol} skipped — outside the pre-market hedge window " +
-                        $"({Cfg.MinutesBeforeMarketOpenHedgeDeltaFlat} min before open).");
-                    continue;
-                }
-                if (!HasSsviSurface(symbol, out string reason))
-                {
-                    Log($"{Time} HedgeDeltaFlatPreMarket: {symbol} skipped — {reason}.");
-                    continue;
-                }
+                Log($"{Time} HedgeDeltaFlatFirstSurface: {underlying} skipped — {reason}.");
+                return;
+            }
 
-                decimal spot = MidPrice(symbol);
-                int priced = 0, unpriced = 0;
-                foreach (Security held in Securities.Values)
-                {
-                    if (held.Type != SecurityType.Option || held.Symbol.Underlying != symbol) continue;
-                    if (Portfolio[held.Symbol].Quantity == 0) continue;
-                    if (TrySurfacePrice((Option)held, spot, out decimal modelPrice))
-                    {
-                        priced++;
-                        Log($"{Time} HedgeDeltaFlatPreMarket: {held.Symbol} surface IV={MidIVSsviRisk(held.Symbol):0.0000} " +
-                            $"modelPrice={modelPrice:0.######} at spot={spot} (no quote yet).");
-                    }
-                    else
-                    {
-                        unpriced++;
-                    }
-                }
+            decimal deltaTotal = PfRisk.RiskByUnderlying(underlying, HedgeMetric(underlying), skipCache: true);
+            decimal band = Cfg.FirstSurfaceHedgeDeltaBandSharesFor(underlying.Value);
+            if (Math.Abs(deltaTotal) <= band)
+            {
+                Log($"{Time} HedgeDeltaFlatFirstSurface: {underlying} not hedging — |delta|={Math.Abs(deltaTotal):0.##} shares " +
+                    $"<= band {band} shares.");
+                return;
+            }
 
-                Log($"{Time} HedgeDeltaFlatPreMarket: {symbol} spot={spot} surfacePriced={priced} unpriced={unpriced}");
-                HedgeOptionWithUnderlying(symbol);
+            Log($"{Time} HedgeDeltaFlatFirstSurface: {underlying} |delta|={Math.Abs(deltaTotal):0.##} shares > band {band} shares " +
+                $"— hedging to delta 0.");
+            ExecuteHedge(underlying, EquityHedgeQuantity(underlying, skipCache: true));
+        }
+
+        /// <summary>
+        /// Consumes the per-underlying flag set by <see cref="ApplySurface"/> when a risk surface whose
+        /// snapshot is at/after today's regular open was installed: the first such surface fires
+        /// <see cref="HedgeDeltaFlatFirstSurface"/> once per underlying (the boolean
+        /// <see cref="FirstSurfaceOfDayHedgeTriggered"/> is set here and reset at midnight). A Hold
+        /// schedule keeps the flag pending for the next slice; a surface without full coverage drops
+        /// the flag without burning the trigger, so the next surface re-arms it.
+        /// </summary>
+        private void ProcessPendingFirstSurfaceHedge()
+        {
+            if (IsWarmingUp || _pendingFirstSurfaceHedge.IsEmpty) return;
+
+            foreach (Symbol symbol in _pendingFirstSurfaceHedge.Keys.ToList())
+            {
+                if (!_pendingFirstSurfaceHedge.TryRemove(symbol, out _)) continue;
+
+                try
+                {
+                    if (FirstSurfaceOfDayHedgeTriggered.TryGetValue(symbol, out bool triggered) && triggered) continue;
+
+                    Symbol equitySymbol = symbol.SecurityType == SecurityType.Equity ? symbol : Underlying(symbol);
+                    if (!Securities.ContainsKey(equitySymbol) || !Cfg.Ticker.Contains(equitySymbol.Value)) continue;
+
+                    // Hold schedule in force (e.g. 09:30-09:31): keep the flag pending for the next slice.
+                    if (IsHedgeOnHold(equitySymbol))
+                    {
+                        _pendingFirstSurfaceHedge[symbol] = true;
+                        continue;
+                    }
+                    if (!IsMyMarketOpen(equitySymbol)) continue;
+
+                    // Unusable surface (missing a held tenor): drop the flag without setting the trigger,
+                    // so the next applied surface re-arms the callback.
+                    if (!HasSsviSurface(equitySymbol, out string surfaceReason))
+                    {
+                        Log($"{Time} ProcessPendingFirstSurfaceHedge: {equitySymbol} surface not usable yet — " +
+                            $"{surfaceReason}; waiting for the next surface.");
+                        continue;
+                    }
+
+                    FirstSurfaceOfDayHedgeTriggered[symbol] = true;
+                    Log($"{Time} ProcessPendingFirstSurfaceHedge: {symbol} first post-open surface — triggering first-surface hedge.");
+                    HedgeDeltaFlatFirstSurface(symbol);
+                }
+                catch (Exception exception)
+                {
+                    // Never let a surface callback kill the slice.
+                    Log($"{Time} ProcessPendingFirstSurfaceHedge: {symbol} failed: {exception.Message}");
+                }
             }
         }
 
@@ -2985,26 +3028,12 @@ namespace QuantConnect.Algorithm.CSharp.Core
             }
         }
 
-        public decimal EquityHedgeQuantity(Symbol underlying)
+        public decimal EquityHedgeQuantity(Symbol underlying, bool skipCache = false)
         {
-            decimal quantity;
-            decimal deltaTotal = PfRisk.RiskByUnderlying(underlying, HedgeMetric(underlying));
-
-            // Hysteresis: trade back to a FRACTION of the band, not to zero. Rebalancing to zero means
-            // the next tick in the same direction breaches again immediately, and with a ~$1 fixed
-            // commission per ticket that ping-pong is the dominant hedge cost. Beta = 1 reproduces the
-            // old behaviour exactly; the default 0.5 halves the traded distance.
-            double beta = Cfg.HedgeBandBetaFor(underlying.Value);
-            if (beta > 0 && beta < 1)
-            {
-                decimal band = GammaBandThreshold(underlying);
-                decimal target = band * (decimal)beta;
-                quantity = Math.Abs(deltaTotal) <= target ? 0 : -(deltaTotal - Math.Sign(deltaTotal) * target);
-            }
-            else
-            {
-                quantity = -deltaTotal;
-            }
+            // Hedge straight back to delta 0: the per-ticket commission is flat and independent of
+            // volume, so trading the full distance costs no more than landing halfway.
+            decimal deltaTotal = PfRisk.RiskByUnderlying(underlying, HedgeMetric(underlying), skipCache: skipCache);
+            decimal quantity = -deltaTotal;
 
             // subtract pending Market order fills
             List<OrderTicket> tickets = orderTickets.TryGetValue(underlying, out tickets) ? tickets : new List<OrderTicket>();

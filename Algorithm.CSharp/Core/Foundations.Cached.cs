@@ -216,32 +216,31 @@ namespace QuantConnect.Algorithm.CSharp.Core
         }
 
         /// <summary>
-        /// Gamma-driven delta band: the width is the delta drift expected over the rehedge horizon, not a
-        /// hand-set intercept. Between hedges delta moves about Gamma * dS, and dS over `h` scales with
-        /// sigma * sqrt(h), so the band tracks dollar gamma instead of being linear in it.
-        /// `floor` keeps the smallest worthwhile trade above the fixed commission.
+        /// Delta-hedge band width in SHARES for the requested shape. Both shapes are cheap, so every
+        /// caller names the shape it wants; <see cref="PortfolioRisk.IsUnderlyingDeltaExceedingBand"/>
+        /// evaluates BOTH on every check to log them side by side and gates only on the configured one.
+        ///   Intercept = intercept + |gammaFactor * GammaTotal| (the historical linear rule).
+        ///   Gamma     = |S * Gamma| * sigma * sqrt(horizonMinutes / 390): the delta drift expected over
+        ///               the rehedge horizon. NO intercept / floor / cap here — the intercept is a
+        ///               share count calibrated at one price level, and the gamma band must stay a pure
+        ///               function of dollar gamma and vol (scale-free w.r.t. the stock price).
         /// </summary>
-        public decimal GammaBandThreshold(Symbol underlying)
+        public decimal GammaBandThreshold(Symbol underlying, HedgeBandShape shape)
         {
-            decimal intercept = Cfg.TotalDeltaHedgeThresholdIntercept.TryGetValue(underlying.Value, out decimal i) ? i : Cfg.TotalDeltaHedgeThresholdIntercept[CfgDefault];
-            if (!string.Equals(Cfg.HedgeBandModeFor(underlying.Value), "gamma", StringComparison.OrdinalIgnoreCase))
+            if (shape == HedgeBandShape.Gamma)
             {
-                decimal gammaFactor = Cfg.TotalDeltaHedgeThresholdGammaFactor.TryGetValue(underlying.Value, out decimal g) ? g : Cfg.TotalDeltaHedgeThresholdGammaFactor[CfgDefault];
-                return intercept + Math.Abs(gammaFactor * PfRisk.RiskByUnderlying(underlying, Metric.GammaTotal));
+                double sigma = Convert.ToDouble(Securities[underlying].VolatilityModel.Volatility);
+                if (!(sigma > 0) || !double.IsFinite(sigma)) return 0m;
+
+                double horizonMinutes = Cfg.HedgeBandHorizonMinutesFor(underlying.Value);
+                double drift = sigma * Math.Sqrt(Math.Max(horizonMinutes, 0) / (390.0 * 60.0));   // sqrt(fraction of session)
+                double dollarGamma = Convert.ToDouble(PfRisk.RiskByUnderlying(underlying, Metric.GammaTotal)) * Convert.ToDouble(MidPrice(underlying));
+                return (decimal)(Math.Abs(dollarGamma) * drift);
             }
 
-            double sigma = Convert.ToDouble(Securities[underlying].VolatilityModel.Volatility);
-            if (!(sigma > 0) || !double.IsFinite(sigma)) return intercept;
-
-            double horizonMinutes = Cfg.HedgeBandHorizonMinutesFor(underlying.Value);
-            double beta = Cfg.HedgeBandBetaFor(underlying.Value);
-            double drift = sigma * Math.Sqrt(Math.Max(horizonMinutes, 0) / (390.0 * 60.0));   // sqrt(fraction of session)
-            double dollarGamma = Convert.ToDouble(PfRisk.RiskByUnderlying(underlying, Metric.GammaTotal)) * Convert.ToDouble(MidPrice(underlying));
-            double band = beta > 0 ? Math.Abs(dollarGamma) * drift / beta : 0;
-
-            decimal floor = Math.Max(intercept, 1m);
-            decimal cap = Math.Max(floor, intercept * 10m);
-            return Math.Clamp((decimal)band, floor, cap);
+            decimal intercept = Cfg.TotalDeltaHedgeThresholdIntercept.TryGetValue(underlying.Value, out decimal i) ? i : Cfg.TotalDeltaHedgeThresholdIntercept[CfgDefault];
+            decimal gammaFactor = Cfg.TotalDeltaHedgeThresholdGammaFactor.TryGetValue(underlying.Value, out decimal g) ? g : Cfg.TotalDeltaHedgeThresholdGammaFactor[CfgDefault];
+            return intercept + Math.Abs(gammaFactor * PfRisk.RiskByUnderlying(underlying, Metric.GammaTotal));
         }
 
         public void ExecuteHedge(Symbol symbol, decimal quantity, OrderType? orderType = null)
