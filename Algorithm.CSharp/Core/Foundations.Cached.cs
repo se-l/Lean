@@ -71,9 +71,7 @@ namespace QuantConnect.Algorithm.CSharp.Core
         /// </summary>
         private void GetHedgeOptionWithUnderlying(Symbol symbol)
         {
-            // The open offset (config MinutesBeforeMarketOpenHedgeDeltaFlat) is what lets the 09:15
-            // pre-market hedge through: without it every hedge path returns early until 09:30.
-            if (IsWarmingUp || !IsMyMarketOpen(symbolSubscribed, TimeSpan.FromMinutes(-Cfg.MinutesBeforeMarketOpenHedgeDeltaFlat))) return;
+            if (IsWarmingUp || !IsMyMarketOpen(symbolSubscribed)) return;
 
             Symbol underlying = Underlying(symbol);
 
