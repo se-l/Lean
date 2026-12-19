@@ -285,7 +285,8 @@ namespace QuantConnect.Algorithm.CSharp.Core
                         modelParams[tenor] = new SSVIParamsRecord(p.Theta, p.Rho, p.Psi);
                     }
                     // Same entry point as the live rows: the seed is the product unless the filter is on.
-                    _algo.ApplySurface(underlying, modelParams, $"history seed {seed.SurfaceId}", seed.IsRaw, forExecution, forRisk);
+                    _algo.ApplySurface(underlying, modelParams, $"history seed {seed.SurfaceId}", seed.IsRaw, forExecution, forRisk,
+                        seed.TimeSnap);
                     _algo.Log($"{_algo.Time} InitializeIVSurfaces: {underlying.Symbol} warm-up seed from " +
                               $"{group.Count()} surface(s), last {seed.SurfaceId} {seed.Status} " +
                               $"event={seed.TimeSnap:yyyy-MM-dd HH:mm:ss} tenors={seed.Tenors.Count} " +

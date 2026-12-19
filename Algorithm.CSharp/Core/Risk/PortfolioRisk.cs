@@ -261,17 +261,22 @@ namespace QuantConnect.Algorithm.CSharp.Core.Risk
 
             decimal gammaTotal = RiskByUnderlying(underlying, Metric.GammaTotal);
 
-            // Band width: `intercept` (20 + |Gamma|) by default, or the gamma-driven width when the
-            // underlying is switched to HedgeBandMode=gamma. One function decides it for the band, the
-            // hedge size and the hysteresis target, so the three cannot drift apart.
-            decimal totalDeltaHedgeThreshold = _algo.GammaBandThreshold(underlying);
+            // Band width: evaluate BOTH shapes every check (cheap — one cached gamma read and a vol
+            // lookup) so the log carries intercept vs gamma side by side, but gate ONLY on the
+            // configured shape. One function decides the width for both, so they cannot drift apart.
+            HedgeBandShape hedgeBandMode = _algo.Cfg.HedgeBandModeFor(underlying.Value);
+            decimal interceptThreshold = _algo.GammaBandThreshold(underlying, HedgeBandShape.Intercept);
+            decimal gammaThreshold = _algo.GammaBandThreshold(underlying, HedgeBandShape.Gamma);
+            decimal totalDeltaHedgeThreshold = hedgeBandMode == HedgeBandShape.Gamma ? gammaThreshold : interceptThreshold;
 
             if (Math.Abs(riskDeltaTotal) > totalDeltaHedgeThreshold)
             {
                 decimal stickyDelta = _algo.PfRisk.RiskByUnderlying(symbol, Metric.DeltaTotal);
                 decimal skewDelta = _algo.PfRisk.RiskByUnderlying(symbol, Metric.DeltaIVdSTotal);
                 string gammaScalpingStatus = _algo.GammaScalpers.TryGetValue(underlying, out GammaScalper gs) ? gs.StatusShort() : "NoGammaScalper";
-                _algo.Log($"{_algo.Time} IsPortfolioDeltExceedingBand: totalDeltaHedgeThreshold={totalDeltaHedgeThreshold}, " +
+                _algo.Log($"{_algo.Time} IsPortfolioDeltExceedingBand: hedgeBandMode={hedgeBandMode}, " +
+                          $"totalDeltaHedgeThreshold={totalDeltaHedgeThreshold}, " +
+                          $"bandIntercept={interceptThreshold}, bandGamma={gammaThreshold}, " +
                           $"riskDSTotal={riskDeltaTotal}, stickyDelta={stickyDelta}, skewDelta={skewDelta}, " +
                           $"skewMode={_algo.Cfg.DeltaHedgeSkewTerm ?? "none"}, MidUnderlying={_algo.MidPrice(underlying)}, " +
                           $"gammaTotal={gammaTotal}, {gammaScalpingStatus}");

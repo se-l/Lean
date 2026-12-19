@@ -49,6 +49,8 @@
   },
   "RiskLimitEODDelta100BpUSDTotalLong": 5,
   "RiskLimitEODDelta100BpUSDTotalShort": -5,
+  // Intercept shape only (HedgeBandMode="intercept"): band = intercept + |gammaFactor * Gamma|.
+  // Ignored by the gamma shape, which is |S*Gamma| * sigma * sqrt(h / 390min) with no floor/cap.
   "TotalDeltaHedgeThresholdIntercept": {
     "_": 20
   },
@@ -244,7 +246,6 @@
     ]
   },
   "MinutesBeforeMarketCloseHedgeDeltaFlat": 1,
-  "MinutesBeforeMarketOpenHedgeDeltaFlat": 15,
   "MinutesAfterOpenMMWindowStarts": 1,
   "MinutesBeforeCloseMMWindowEnds": 1,
   "MinutesBeforeCloseHedgeToAcrossDs": 2,
@@ -267,8 +268,8 @@
   // in dev containers, same path cached by rclone on vultr1); train/publish through Fino.Storage.
   "EquityHedgeFillRaceModelDir": "/mnt/trade/models/fill_race/model_optfill_equity_h5",
   // Band shape for the delta hedge: "intercept" (20 + |Gamma|) or "gamma" (expected delta drift over
-  // HedgeBandHorizonMinutes). Beta = fraction of the band the hedge lands on (1 = edge, 0.5 = half way
-  // back to flat). Beta < 1 is the hysteresis that stops the next tick breaching again.
+  // HedgeBandHorizonMinutes). Hedges always trade straight back to delta 0 (no hysteresis): the
+  // per-ticket commission is flat, independent of volume.
   // Equity on Tick while option contracts stay on Second: quote ticks are filtered to BBO changes
   // (EquityQuoteChangeFilter) and only the equity hedge ticket is repriced on that path.
   "EquityTickResolution": true,
@@ -310,10 +311,16 @@
   "BidAskIvMode": { "_": "invert" },
   "HedgeBandMode": { "_": "intercept" },
   "HedgeBandHorizonMinutes": { "_": 30 },
-  "HedgeBandBeta": { "_": 1.0 },
+  // First-surface-of-day hedge: trigger band in SHARES of underlying delta (not USD). The hedge
+  // runs once per underlying after the first post-open SSVI surface and sizes back to delta 0.
+  "FirstSurfaceHedgeDeltaBandShares": { "_": 3 },
   "MaxDesiredOrders": 20,
   // How many portfolios Mind is asked for (proto NPortfolios) and how many Lean keeps.
-  "MaxTargetPortfolios": 1,
+  "MaxTargetPortfolios": 10,
+  // Objective floor for a received target portfolio: kept only when Objective > this value
+  // (strictly), on both the theta-capture and the earnings/vega response paths.
+  // 0 keeps the historical behaviour: only strictly positive-objective books.
+  "MinTargetPortfolioObjective": 0,
   // Theta fill cap, FRACTION OF THE QUOTED SPREAD past the solver's presumed fill price:
   // 0 = hard at the solver IV, 0.5 = presumed fill (e.g. mid) may be relaxed to the touch.
   // Applied only when the fill side matches the target holding; the sweep itself is unchanged.
@@ -355,5 +362,7 @@
   "UnderlyingMovedX2CheckDeltaRiskExceedingBand": {"_":  0.002},
   "ThetaMarginBudget": {"_":  2000},
   // Gross option-lot budget for the post-earnings theta-capture solver (not the earnings schedule).
-  "ThetaTargetContracts": 10
+  "ThetaTargetContracts": 10,
+  // Theta profile: return every near-optimal portfolio with objective >= this fraction of the best.
+  "ThetaPortfolioObjectiveFrac": 0.99
 }

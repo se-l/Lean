@@ -6,6 +6,20 @@ using static QuantConnect.Algorithm.CSharp.Core.Statics;
 
 namespace QuantConnect.Algorithm.CSharp.Core
 {
+    /// <summary>
+    /// Shape of the delta-hedge trigger band, selected per underlying through the
+    /// <c>HedgeBandMode</c> map (JSON: "intercept" / "gamma"). The band is only the WHEN;
+    /// the hedge always sizes straight back to delta 0.
+    /// </summary>
+    [Newtonsoft.Json.JsonConverter(typeof(Newtonsoft.Json.Converters.StringEnumConverter))]
+    public enum HedgeBandShape
+    {
+        /// <summary>Band = intercept + |gammaFactor × Γ|.</summary>
+        Intercept,
+        /// <summary>Band = |SΓ|·σ·√(h/390min): the expected delta drift over HedgeBandHorizonMinutes.</summary>
+        Gamma
+    }
+
     public class FoundationsConfig : AlgoConfig
     {
         public DateTime StartDate { get; set; }
@@ -31,6 +45,14 @@ namespace QuantConnect.Algorithm.CSharp.Core
         /// </summary>
         public int MaxTargetPortfolios { get; set; } = 10;
         /// <summary>
+        /// Objective floor for a received target portfolio: a book is kept only when
+        /// <c>Objective &gt; MinTargetPortfolioObjective</c> (strictly). Applied on both response
+        /// paths — theta-capture near-optimal alternatives and the earnings/vega candidate stream.
+        /// 0 keeps the historical behaviour: only strictly positive-objective books are kept.
+        /// Live-tunable over the config channel.
+        /// </summary>
+        public double MinTargetPortfolioObjective { get; set; } = 0.0;
+        /// <summary>
         /// Minimum days to expiration for CLOSING a position on the target-holdings path (post-release
         /// buy-backs and sells). -1 disables the gate entirely. Per underlying, "_" is the default:
         /// { "_": 7, "AMAT": -1 }. Was hardcoded to 7 in UtilityOrderEarnings.GetUtilityTargetHoldings.
@@ -46,6 +68,13 @@ namespace QuantConnect.Algorithm.CSharp.Core
         /// later if needed.
         /// </summary>
         public int ThetaTargetContracts { get; set; } = 10;
+        /// <summary>
+        /// Theta profile: Mind returns every near-optimal portfolio whose objective is at least
+        /// this fraction of the best portfolio objective (sent as
+        /// <c>RequestTargetPortfoliosPb.PortfolioObjectiveFrac</c>). 0 keeps the old
+        /// single-best-book behaviour on old servers; 0.99 keeps the near-optimal pool.
+        /// </summary>
+        public double ThetaPortfolioObjectiveFrac { get; set; } = 0.99;
         public Dictionary<string, int> MinDteClosePosition { get; set; }
         public Dictionary<string, DiscountParams> DiscountParams { get; set; }
         public decimal RiskLimitEODDelta100BpUSDTotalLong { get; set; }
@@ -84,15 +113,6 @@ namespace QuantConnect.Algorithm.CSharp.Core
         public int RequestContractsSchedulesBacktestNMaximum { get; set; }
         public Dictionary<string, List<RequestContractsScheduleCfg>> RequestContractsSchedules { get; set; }
         public int MinutesBeforeMarketCloseHedgeDeltaFlat { get; set; }
-
-        /// <summary>
-        /// Minutes before the regular open at which the pre-market delta hedge runs — 15 puts it at
-        /// 09:15. The same value is used as the market-open guard's offset
-        /// (IsMyMarketOpen(symbol, -this)), so hedging is permitted from that minute; without it every
-        /// hedge path returns early until 09:30 and the opening move is carried naked.
-        /// Set 0 to disable the pre-market hedge.
-        /// </summary>
-        public int MinutesBeforeMarketOpenHedgeDeltaFlat { get; set; } = 15;
 
         public int MinutesAfterOpenMMWindowStarts { get; set; }
         public int MinutesBeforeCloseMMWindowEnds { get; set; }
@@ -282,30 +302,36 @@ namespace QuantConnect.Algorithm.CSharp.Core
         /// <summary>Reuse is only valid while both IVs stay within this absolute band (default 2 vol pts).</summary>
         public double SweepMemoIvTolerance { get; set; } = 0.02;
 
-        public Dictionary<string, string> HedgeBandMode { get; set; }
+        public Dictionary<string, HedgeBandShape> HedgeBandMode { get; set; }
 
         /// <summary>Rehedge horizon in minutes for HedgeBandMode=gamma: how long you expect to hold a hedge
         /// before the drift term earns another trade. Longer = fewer, larger hedges.</summary>
         public Dictionary<string, double> HedgeBandHorizonMinutes { get; set; }
 
-        /// <summary>Fraction of the band the hedge lands on (1 = to the edge, 0.5 = halfway back to flat).
-        /// Below 1 is what stops the next tick in the same direction from breaching again.</summary>
-        public Dictionary<string, double> HedgeBandBeta { get; set; }
-
-        public string HedgeBandModeFor(string ticker) =>
-            HedgeBandMode != null && HedgeBandMode.TryGetValue(ticker, out string mode) ? mode
+        public HedgeBandShape HedgeBandModeFor(string ticker) =>
+            HedgeBandMode != null && HedgeBandMode.TryGetValue(ticker, out HedgeBandShape mode) ? mode
             : HedgeBandMode != null && HedgeBandMode.TryGetValue(CfgDefault, out mode) ? mode
-            : "intercept";
+            : HedgeBandShape.Intercept;
 
         public double HedgeBandHorizonMinutesFor(string ticker) =>
             HedgeBandHorizonMinutes != null && HedgeBandHorizonMinutes.TryGetValue(ticker, out double h) ? h
             : HedgeBandHorizonMinutes != null && HedgeBandHorizonMinutes.TryGetValue(CfgDefault, out h) ? h
             : 30.0;
 
-        public double HedgeBandBetaFor(string ticker) =>
-            HedgeBandBeta != null && HedgeBandBeta.TryGetValue(ticker, out double b) ? b
-            : HedgeBandBeta != null && HedgeBandBeta.TryGetValue(CfgDefault, out b) ? b
-            : 0.5;
+        /// <summary>
+        /// Trigger band for the first-surface-of-day hedge, in SHARES of underlying delta (not USD):
+        /// the hedge runs once per underlying, right after the first SSVI risk surface whose snapshot
+        /// falls inside the regular session, and fires only when |delta| in shares exceeds this value.
+        /// It then sizes straight back to delta 0. Per underlying, "_" is the default (3 shares).
+        /// </summary>
+        public Dictionary<string, decimal> FirstSurfaceHedgeDeltaBandShares { get; set; } =
+            new Dictionary<string, decimal> { { CfgDefault, 3m } };
+
+        public decimal FirstSurfaceHedgeDeltaBandSharesFor(string ticker) =>
+            FirstSurfaceHedgeDeltaBandShares != null
+                ? (FirstSurfaceHedgeDeltaBandShares.TryGetValue(ticker, out decimal band) ? band
+                   : FirstSurfaceHedgeDeltaBandShares.TryGetValue(CfgDefault, out band) ? band : 3m)
+                : 3m;
 
         /// <summary>
         /// Emit every utility component as an OTLP gauge. Replaces the per-underlying
