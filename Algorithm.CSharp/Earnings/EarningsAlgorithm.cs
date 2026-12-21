@@ -138,7 +138,7 @@ namespace QuantConnect.Algorithm.CSharp.Earnings
                 runId);
             ConfigUpdates.Start(CfgAlgo.MQHost, CfgAlgo.MQPort, CfgAlgo.MQUser, CfgAlgo.MQPass, CfgAlgo.MQVirtualHost);
 
-            UtilityOrderFactory utilityOrderFactory = new (typeof(UtilityOrderEarnings), typeof(UtilityOrderTheta));
+            UtilityOrderFactory utilityOrderFactory = new (typeof(UtilityOrderEarnings), typeof(UtilityThetaCapture));
             InitializeAlgo(utilityOrderFactory);
             SetStartDate(CfgAlgo.StartDate);
             SetEndDate(CfgAlgo.EndDate);
@@ -550,25 +550,21 @@ namespace QuantConnect.Algorithm.CSharp.Earnings
             var nextReleaseDate = NextReleaseDate(underlying);
             List<TargetPortfolioPb> books = TargetPortfolios[underlying].ToList();
 
-            // The theta profile has ONE target book. The earnings path merges the response's
-            // alternatives by keeping the most extreme side (Math.Min/Max below); for theta that
-            // unioned separate solves — two 10-lot books became a 20-lot target, and ten sessions
-            // ended holding 46 gross lots across seven expiries against a 9-symbol / 10-lot target.
-            // Take the best book and treat it as the complete target map for this underlying: the
-            // book's holdings, plus every option of this underlying we still hold that the book
-            // does not name at 0 (close it). Building the whole map and swapping it in keeps
-            // TargetHoldings a function of (book, holdings) — no caller has to hand this function
-            // an empty map, and a held contract the book drops cannot fall out of the order path
-            // (CaptureScope admits only contracts ContractScopedForNewPosition finds in the map).
+            // Theta profile: the surviving books are the viable near-optimal alternatives. Quote the
+            // union of their books (once the fill sequence identifies one winner this is exactly
+            // its map) and ACTIVELY FLATTEN: every option of this underlying we still hold that no
+            // surviving book wants is targeted at 0. Building the whole map and swapping it in
+            // keeps TargetHoldings a function of (books, holdings) — no caller has to hand this
+            // function an empty map, and a held contract the books drop cannot fall out of the
+            // order path (CaptureScope admits only contracts ContractScopedForNewPosition finds).
             if (thetaProfile)
             {
                 var next = new Dictionary<Symbol, decimal>();
-                TargetPortfolioPb best = books.OrderByDescending(pf => pf.Objective).FirstOrDefault();
-                if (best != null)
+                foreach (TargetPortfolioPb portfolio in books.OrderByDescending(pf => pf.Objective))
                 {
                     Log(
-                        $"{Time} {underlying} WeightedAvgDNLV: {best.ResultStressTestDs.WeightedDnlv:0.00}, Obj: {best.Objective:0.00}, TargetPortfolio: {Portfolio2String(best)}");
-                    foreach (var holding in best.Holdings.Values)
+                        $"{Time} {underlying} WeightedAvgDNLV: {portfolio.ResultStressTestDs.WeightedDnlv:0.00}, Obj: {portfolio.Objective:0.00}, TargetPortfolio: {Portfolio2String(portfolio)}");
+                    foreach (var holding in portfolio.Holdings.Values)
                     {
                         // Resolved WITHOUT requiring a subscription: TargetHoldings is what the
                         // subscription sync diffs against, so a first-time contract must land here
@@ -579,7 +575,23 @@ namespace QuantConnect.Algorithm.CSharp.Earnings
                             Log($"{Time} SetTargetHoldingsFromTargetPortfolios: {underlying} cannot resolve '{holding.Symbol}' from SymbolCache or the session chain. Skipping.");
                             continue;
                         }
-                        next[option] = (int)holding.Quantity;
+                        decimal quantity = (int)holding.Quantity;
+                        if (next.TryGetValue(option, out decimal currentQuantity))
+                        {
+                            if (quantity == 0 || currentQuantity * quantity < -0.5m)
+                            {
+                                // Alternatives disagree on side: the best-objective book was added first.
+                                Log($"{Time} SetTargetHoldingsFromTargetPortfolios: {underlying} conflicting quantities for {option} across books ({currentQuantity} vs {quantity}); keeping {currentQuantity}.");
+                                continue;
+                            }
+                            next[option] = quantity < 0
+                                ? Math.Min(currentQuantity, quantity)
+                                : Math.Max(currentQuantity, quantity);
+                        }
+                        else
+                        {
+                            next[option] = quantity;
+                        }
                     }
                 }
 
@@ -702,7 +714,7 @@ namespace QuantConnect.Algorithm.CSharp.Earnings
             Dictionary<Symbol, decimal> simulatedTargetHoldings = new();
             foreach (TargetPortfolioPb portfolio in portfolios.ToList())
             {
-                if (portfolio.Objective <= 0)
+                if (portfolio.Objective <= Cfg.MinTargetPortfolioObjective)
                 {
                     continue;
                 }
@@ -850,7 +862,14 @@ namespace QuantConnect.Algorithm.CSharp.Earnings
             // whole response down with it.
             PrimeContractSymbols(e.ResponseTargetPortfolios.TargetPortfolios, underlying);
 
-            var targetPfs = TargetPortfoliosWithoutOppositeQuantities(e.ResponseTargetPortfolios.TargetPortfolios, underlying).ToArray();
+            // Theta capture returns near-optimal ALTERNATIVES (all within the request's objective
+            // floor), so they may legitimately disagree on a leg; the cross-book opposite-quantity
+            // filter is for the earnings candidate stream (where every book is an adjustment of
+            // the same target) and would silently drop theta alternatives.
+            var receivedPfs = e.ResponseTargetPortfolios.TargetPortfolios;
+            var targetPfs = (UseThetaProfile(underlying)
+                ? receivedPfs.Where(pf => pf.Objective > Cfg.MinTargetPortfolioObjective).ToArray()
+                : TargetPortfoliosWithoutOppositeQuantities(receivedPfs, underlying).ToArray());
             Log($"{Time} OnTargetPortfolios: {targetPfs.Length} portfolios received. IsLastTransmission: {e.ResponseTargetPortfolios.IsLastTransmission}");
             if (!targetPfs.Any())
             {
@@ -866,6 +885,11 @@ namespace QuantConnect.Algorithm.CSharp.Earnings
                 return;
             }
 
+            // Resolve the set of underlyings this response covers ONCE, and start a fresh book set
+            // only when no transmission is in flight for that underlying. Doing the in-flight check
+            // per portfolio made a single-message response (IsLastTransmission=true) clear the list
+            // on every iteration, so only the LAST portfolio survived; multi-portfolio theta
+            // responses then behaved like a single-book response.
             foreach (string pfUnderlying in targetPfs.Select((p) => p.Underlying).Distinct())
             {
                 if (string.IsNullOrEmpty(pfUnderlying) || !Securities.ContainsKey(pfUnderlying))
@@ -873,13 +897,13 @@ namespace QuantConnect.Algorithm.CSharp.Earnings
                     Log($"{Time} OnTargetPortfolios: Underlying '{pfUnderlying}' not subscribed. Skipping.");
                     continue;
                 }
-                TargetPortfolios[Securities[pfUnderlying].Symbol] = new();
+                Symbol pfUnderlyingSymbol = Securities[pfUnderlying].Symbol;
+                if (!TargetPortfoliosInTransmission.TryGetValue(pfUnderlyingSymbol, out bool inFlight) || !inFlight)
+                {
+                    TargetPortfolios[pfUnderlyingSymbol] = new List<TargetPortfolioPb>();
+                    TargetPortfoliosInTransmission[pfUnderlyingSymbol] = true;
+                }
             }
-
-            bool loggedBestMarginalUtil = false;
-            // Best-ranked first: the presumed-fill IVs must describe the book Lean will actually
-            // hold. Applying every portfolio let each worse book overwrite the best one's IVs.
-            var presumedIvApplied = new HashSet<Symbol>();
 
             foreach (TargetPortfolioPb pf in targetPfs.OrderBy(pf => pf.Objective).Reverse())
             {
@@ -887,33 +911,12 @@ namespace QuantConnect.Algorithm.CSharp.Earnings
                     ? underlying
                     : Securities[pf.Underlying].Symbol;
 
-                if (presumedIvApplied.Add(pfSymbol))
-                {
-                    pf.Ivs.DoForEach(kvp =>
-                    {
-                        Symbol symbol = ResolveOptionContract(pfSymbol, kvp.Key);
-                        if (symbol != null && Securities.ContainsKey(symbol))
-                        {
-                            if (Securities[symbol].Type != SecurityType.Option) return;
-                            Option option = (Option)Securities[symbol];
-                            PresumedFillIV[option] = kvp.Value;
-                        }
-                    });
-                }
-
                 if (string.IsNullOrEmpty(pf.Underlying) || !Securities.ContainsKey(pf.Underlying))
                 {
                     Log($"{Time} OnTargetPortfolios: Underlying '{pf.Underlying}' not subscribed. Skipping portfolio: {Portfolio2String(pf)}");
                     continue;
                 }
                 underlying = pfSymbol;
-                // Start of a transmission: drop the books from the previous solve. Multi-part
-                // transmissions keep appending until IsLastTransmission, which ends the run.
-                if (!TargetPortfoliosInTransmission.TryGetValue(underlying, out bool inFlight) || !inFlight)
-                {
-                    TargetPortfolios[underlying] = new List<TargetPortfolioPb>();
-                    TargetPortfoliosInTransmission[underlying] = true;
-                }
                 if (TargetPortfolios.TryGetValue(underlying, out List<TargetPortfolioPb> list))
                 {
                     list.Add(pf);
@@ -922,61 +925,74 @@ namespace QuantConnect.Algorithm.CSharp.Earnings
                 {
                     TargetPortfolios[underlying] = new List<TargetPortfolioPb> { pf };
                 }
-                // Final part of this transmission: the next response starts a fresh book set.
-                if (e.ResponseTargetPortfolios.IsLastTransmission)
-                {
-                    TargetPortfoliosInTransmission[underlying] = false;
-                }
 
-                foreach (var kvp in (pf.MarginalUtility.Count > 0
-                             ? pf.MarginalUtility
-                             : pf.ResultStressTestDs.MarginalUtilityByHolding)) // Includes dNLV and a utility for going delta neutral (should split)
-                {
-                    Symbol symbol = ResolveOptionContract(underlying, kvp.Key);
-                    if (symbol != null &&
-                        pf.ResultStressTestDs.Holdings.TryGetValue(kvp.Key, out HoldingPb holdingPb))
-                    {
-                        // MarginalUtility can be for either adding or removing a symbol from the portfolio. Marginal is not just for adding. Done this way as utility is non-linear. Direction is chosen based on TargetPortfolio.
-                        Core.Holding holding = new(symbol, Math.Sign(holdingPb.Quantity));
-                        MarginalUtility[holding] = kvp.Value;
-                        if (!loggedBestMarginalUtil)
-                        {
-                            Log($"{Time} MarginalUtility for Quantity={holding.Quantity}, Symbol={holding.Symbol}, Val={kvp.Value:0.00}, Quantity={holding.Quantity}");
-                            loggedBestMarginalUtil = true;
-                        }
-                    }
-                }
                 Log($"{Time} TargetPortfolio {pf.Underlying}: objective={pf.Objective:0.00} " +
                     $"totalUtility={pf.TotalUtility:0.00} equity={pf.Equity:0} " +
-                    $"marginalUtilities={pf.MarginalUtility.Count}");
+                    $"marginalUtilities={pf.MarginalUtility.Count} utilities={pf.PortfolioUtilities.Count}");
+                // Per-order utility the response returned (Mind's marginal_utility, fallback to the
+                // nested stress map): this is what evaluates/ranks the order, so a bad/missing value
+                // is why an order would not be placed.
+                var orderUtilitySource = pf.MarginalUtility.Count > 0
+                    ? pf.MarginalUtility
+                    : pf.ResultStressTestDs?.MarginalUtilityByHolding;
+                foreach (var holding in pf.Holdings.Values)
+                {
+                    double marginalUtility = 0;
+                    orderUtilitySource?.TryGetValue(holding.Symbol, out marginalUtility);
+                    Log($"{Time} TargetPortfolio {pf.Underlying} orderUtility {holding.Symbol} " +
+                        $"qty={holding.Quantity:0} marginalUtility={marginalUtility:0.0000}");
+                }
+                if (pf.PortfolioUtilities.Count > 0)
+                {
+                    string utilities = string.Join(", ", pf.PortfolioUtilities
+                        .OrderBy(kvp => kvp.Key)
+                        .Select(kvp => $"{kvp.Key}={kvp.Value:0.0000}"));
+                    Log($"{Time} TargetPortfolio {pf.Underlying} portfolioUtilities [{utilities}]");
+                }
             }
 
-            // This overrides the risk scenario set to achieve delta neutral. Dont want that when PricingStategy is going delta neutral.
+            // Final part of this response's transmission: the next response starts a fresh book set
+            // for every underlying that participated here.
+            if (e.ResponseTargetPortfolios.IsLastTransmission)
+            {
+                foreach (TargetPortfolioPb pf in targetPfs)
+                {
+                    if (!string.IsNullOrEmpty(pf.Underlying) && Securities.ContainsKey(pf.Underlying))
+                    {
+                        TargetPortfoliosInTransmission[Securities[pf.Underlying].Symbol] = false;
+                    }
+                }
+            }
+
+            // Best objective first, cap at MaxTargetPortfolios; theta alternatives are then
+            // whittled by the holdings they already agree with (matched holdings). Derived state
+            // (marginal utility, sweeper, target map, presumed fill IVs) is rebuilt once from the
+            // surviving books so no stale or disagreeing path keeps a dropped portfolio alive.
             foreach (var kvp in TargetPortfolios)
             {
-                TargetPortfolios[kvp.Key] = kvp.Value
-                    // To be moved upstream
-                    // Best objective first, and only the best 20: the response carries hundreds of
-                    // candidate portfolios and every one of them is carried through the utility and
-                    // stress-test paths. The set is already ranked by objective (maxObjective), so
-                    // this keeps the actionable head and drops the tail.
+                var books = kvp.Value
                     .OrderByDescending(pf => pf.Objective)
                     .Take(Math.Max(1, Cfg.MaxTargetPortfolios))
                     .ToList();
-                SetEquiUtilitySweeperFromTargetPortfolios(TargetPortfolios[kvp.Key], kvp.Key);
+                if (UseThetaProfile(kvp.Key))
+                {
+                    books = WhittleTargetPortfoliosByHoldings(kvp.Key, books);
+                }
+                TargetPortfolios[kvp.Key] = books;
+                Log($"{Time} OnTargetPortfolios: {kvp.Key} viable={books.Count}" +
+                    (books.Count > 0 ? $" maxObjective={books.Max(pf => pf.Objective):0.00}" : ""));
             }
 
             SetTargetHoldingsFromTargetPortfolios();
 
             // Subscriptions follow the decision state, so this runs AFTER TargetHoldings was rebuilt:
             // holdings ∪ {target != 0}, diffed against what is already subscribed.
-            SyncOptionSubscriptions(underlying, "target portfolios");
-
-            // The sweeper was built before these subscriptions existed (it runs in the trim loop above),
-            // so every first-time contract was skipped. Rebuild it now that they are carried.
-            if (TargetPortfolios.TryGetValue(underlying, out List<TargetPortfolioPb> sweptPortfolios))
+            foreach (var kvp in TargetPortfolios)
             {
-                SetEquiUtilitySweeperFromTargetPortfolios(sweptPortfolios, underlying);
+                SyncOptionSubscriptions(kvp.Key, "target portfolios");
+                ApplyPresumedFillIVsFromTargetPortfolios(kvp.Key);
+                RebuildMarginalUtilityFromTargetPortfolios(kvp.Key, kvp.Value);
+                SetEquiUtilitySweeperFromTargetPortfolios(kvp.Value, kvp.Key);
             }
 
             Log($"{Time} OnResponseTargetPortfolios(): Schedule RunSignals {underlying}");
@@ -1149,10 +1165,211 @@ namespace QuantConnect.Algorithm.CSharp.Earnings
         }
 
         /// <summary>
+        /// Portfolio holdings resolved to Symbols and signed integer quantities. The wire keys are
+        /// contract strings; resolve through the session chain once per portfolio.
+        /// </summary>
+        private Dictionary<Symbol, decimal> PortfolioHoldingsBySymbol(TargetPortfolioPb portfolio, Symbol underlying)
+        {
+            var bySymbol = new Dictionary<Symbol, decimal>();
+            foreach (var kvp in portfolio.Holdings)
+            {
+                Symbol symbol = ResolveOptionContract(underlying, kvp.Key);
+                if (symbol != null)
+                {
+                    bySymbol[symbol] = (int)kvp.Value.Quantity;
+                }
+            }
+            return bySymbol;
+        }
+
+        /// <summary>
+        /// A held option AGREES with a target portfolio when the portfolio names that contract on
+        /// the same side with at least the held size (the remainder is the order the book still
+        /// wants). Missing, zero, opposite side or smaller size contradicts the holding.
+        /// </summary>
+        private static bool PortfolioAgreesWithHolding(Dictionary<Symbol, decimal> target, decimal algoQuantity, Symbol symbol)
+        {
+            if (!target.TryGetValue(symbol, out decimal targetQuantity) || targetQuantity == 0m)
+            {
+                return false;
+            }
+            if (Math.Sign(targetQuantity) != Math.Sign(algoQuantity))
+            {
+                return false;
+            }
+            return Math.Abs(targetQuantity) >= Math.Abs(algoQuantity);
+        }
+
+        /// <summary>
+        /// Theta profile: whittle the candidate target portfolios by the holdings they already
+        /// agree with ("matched holdings"). For every option the account holds that appears in at
+        /// least one candidate, keep only the candidates that still agree with it. A fill therefore
+        /// removes the alternatives that contradict the book the account is actually building.
+        /// </summary>
+        private List<TargetPortfolioPb> WhittleTargetPortfoliosByHoldings(Symbol underlying, List<TargetPortfolioPb> books)
+        {
+            if (books.Count <= 1)
+            {
+                return books;
+            }
+
+            var held = Portfolio
+                .Where(kvp => kvp.Key.SecurityType == SecurityType.Option
+                              && Underlying(kvp.Key) == underlying
+                              && kvp.Value.Quantity != 0)
+                .Select(kvp => (Symbol: kvp.Key, Quantity: kvp.Value.Quantity))
+                .ToList();
+            if (held.Count == 0)
+            {
+                return books;
+            }
+
+            var maps = books.ToDictionary(pf => pf, pf => PortfolioHoldingsBySymbol(pf, underlying));
+            bool Agrees(TargetPortfolioPb pf, (Symbol Symbol, decimal Quantity) h) =>
+                PortfolioAgreesWithHolding(maps[pf], h.Quantity, h.Symbol);
+
+            var matched = held.Where(h => books.Any(pf => Agrees(pf, h))).ToList();
+            if (matched.Count == 0)
+            {
+                return books;
+            }
+
+            var kept = books.Where(pf => matched.All(m => Agrees(pf, m))).ToList();
+            if (kept.Count == 0)
+            {
+                // Matched legs came from different alternatives (no single book contains them all):
+                // keep the alternatives agreeing with the most matched holdings instead of dropping
+                // every candidate.
+                var scored = books.Select(pf => (Portfolio: pf, Score: matched.Count(m => Agrees(pf, m)))).ToList();
+                int bestScore = scored.Max(x => x.Score);
+                kept = scored.Where(x => x.Score == bestScore).Select(x => x.Portfolio).ToList();
+                Log($"{Time} WhittleTargetPortfolios({underlying}): no candidate agrees with all " +
+                    $"{matched.Count} matched holding(s); keeping {kept.Count} with best agreement ({bestScore}).");
+            }
+
+            if (kept.Count != books.Count)
+            {
+                string matchedText = string.Join(", ", matched.Select(m => $"{m.Symbol.Value}:{m.Quantity:0}"));
+                Log($"{Time} WhittleTargetPortfolios({underlying}): {books.Count} -> {kept.Count} viable " +
+                    $"targets; matched=[{matchedText}]");
+            }
+            return kept;
+        }
+
+        /// <summary>
+        /// Rebuild Lean's per-contract marginal utility dictionary for one underlying from the
+        /// surviving target portfolios. The values are Mind's solver marginal utilities
+        /// (<c>TargetPortfolioPb.marginal_utility</c>), never recomputed here; when alternatives
+        /// disagree on a contract the highest marginal wins, matching the sweeper's ranking.
+        /// </summary>
+        private void RebuildMarginalUtilityFromTargetPortfolios(Symbol underlying, List<TargetPortfolioPb> books)
+        {
+            foreach (var key in MarginalUtility.Keys.Where(h => Underlying(h.Symbol) == underlying).ToList())
+            {
+                MarginalUtility.TryRemove(key, out _);
+            }
+
+            int count = 0;
+            foreach (TargetPortfolioPb pf in books.OrderByDescending(p => p.Objective))
+            {
+                var source = pf.MarginalUtility.Count > 0
+                    ? pf.MarginalUtility
+                    : pf.ResultStressTestDs?.MarginalUtilityByHolding;
+                if (source == null || source.Count == 0)
+                {
+                    continue;
+                }
+
+                foreach (var kvp in source)
+                {
+                    Symbol symbol = ResolveOptionContract(underlying, kvp.Key);
+                    if (symbol == null || symbol.SecurityType != SecurityType.Option)
+                    {
+                        continue;
+                    }
+
+                    decimal quantity;
+                    bool haveQuantity = false;
+                    if (pf.Holdings.TryGetValue(kvp.Key, out HoldingPb portfolioHolding))
+                    {
+                        quantity = (decimal)portfolioHolding.Quantity;
+                        haveQuantity = true;
+                    }
+                    else if (pf.ResultStressTestDs != null &&
+                             pf.ResultStressTestDs.Holdings.TryGetValue(kvp.Key, out HoldingPb stressHolding))
+                    {
+                        quantity = (decimal)stressHolding.Quantity;
+                        haveQuantity = true;
+                    }
+                    else
+                    {
+                        quantity = 0m;
+                        foreach (var candidate in pf.Holdings)
+                        {
+                            if (ResolveOptionContract(underlying, candidate.Key) == symbol)
+                            {
+                                quantity = (decimal)candidate.Value.Quantity;
+                                haveQuantity = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!haveQuantity || quantity == 0m)
+                    {
+                        continue;
+                    }
+
+                    Core.Holding holding = new(symbol, Math.Sign(quantity));
+                    if (!MarginalUtility.TryGetValue(holding, out double existing) || kvp.Value > existing)
+                    {
+                        MarginalUtility[holding] = kvp.Value;
+                        count++;
+                    }
+                }
+            }
+        }
+
+        /// <summary>
+        /// Immediately after a response, copy the presumed-fill IVs of every surviving portfolio
+        /// into <c>PresumedFillIV</c>, best objective first (first writer wins). All contracts a
+        /// surviving portfolio names must be capped by their own solver fill IV, not just the best
+        /// book's legs.
+        /// </summary>
+        private void ApplyPresumedFillIVsFromTargetPortfolios(Symbol underlying)
+        {
+            if (!TargetPortfolios.TryGetValue(underlying, out List<TargetPortfolioPb> books) || books.Count == 0)
+            {
+                return;
+            }
+
+            foreach (Option stale in PresumedFillIV.Keys.Where(o => Underlying(o.Symbol) == underlying).ToList())
+            {
+                PresumedFillIV.TryRemove(stale, out _);
+            }
+
+            var applied = new HashSet<Option>();
+            foreach (TargetPortfolioPb pf in books.OrderByDescending(p => p.Objective))
+            {
+                foreach (var kvp in pf.Ivs)
+                {
+                    Symbol symbol = ResolveOptionContract(underlying, kvp.Key);
+                    if (symbol == null || !Securities.TryGetValue(symbol, out Security security) || security is not Option option)
+                    {
+                        continue;
+                    }
+                    if (applied.Add(option))
+                    {
+                        PresumedFillIV[option] = kvp.Value;
+                    }
+                }
+            }
+        }
+
+        /// <summary>
         /// Keeps only the cached target portfolios still reachable from the current holdings, then
-        /// re-derives everything that depends on the set (utility sweeper, target holdings). Used
-        /// after a fill or a cancellation, where the previous code cleared the whole cache and left
-        /// the algorithm unquoted until a fresh solve arrived.
+        /// re-derives everything that depends on the set (marginal utility, utility sweeper, target
+        /// holdings). Used after a fill or a cancellation, where the previous code cleared the whole
+        /// cache and left the algorithm unquoted until a fresh solve arrived.
         /// </summary>
         public void ReduceTargetPortfolios(Symbol underlying, Symbol fillSymbol = null, decimal fillQuantity = 0)
         {
@@ -1160,18 +1377,28 @@ namespace QuantConnect.Algorithm.CSharp.Earnings
             {
                 return;
             }
-            
-            TargetPortfolios[underlying] = cached;
 
-            // SetEquiUtilitySweeperFromTargetPortfolios(kept);
-            // SetTargetHoldingsFromTargetPortfolios(underlying);
+            // Theta alternatives are whittled to the books that still agree with the actual
+            // holdings ("matched holdings"); the earnings/vega candidate set keeps its old
+            // reduce-not-clear behaviour.
+            var kept = UseThetaProfile(underlying)
+                ? WhittleTargetPortfoliosByHoldings(underlying, cached)
+                : cached;
+            TargetPortfolios[underlying] = kept;
+
+            RebuildMarginalUtilityFromTargetPortfolios(underlying, kept);
+            ApplyPresumedFillIVsFromTargetPortfolios(underlying);
+            if (UseThetaProfile(underlying))
+            {
+                SetEquiUtilitySweeperFromTargetPortfolios(kept, underlying);
+            }
 
             // Anything a live ticket is resting on that no surviving portfolio wants has to go:
             // a fill narrows the target set, and an order for a dropped contract would otherwise sit
             // there forever (CancelOrdersNotAlignedWithTargetPortfolio only looks at TargetHoldings,
             // which no longer contains it).
             var heldBySurvivors = new HashSet<Symbol>();
-            foreach (var portfolio in cached)
+            foreach (var portfolio in kept)
             {
                 foreach (var holding in portfolio.Holdings.Values)
                 {
@@ -1205,7 +1432,7 @@ namespace QuantConnect.Algorithm.CSharp.Earnings
             }
 
             var fillText = fillSymbol == null ? string.Empty : $" after fill {fillSymbol} qty={fillQuantity}";
-            Log($"{Time} ReduceTargetPortfolios({underlying}){fillText}: {cached.Count} targets reachable, " +
+            Log($"{Time} ReduceTargetPortfolios({underlying}){fillText}: {cached.Count} -> {kept.Count} targets viable, " +
                 $"{orphans.Count} orphan ticket(s) cancelled.");
         }
 
@@ -1402,7 +1629,10 @@ namespace QuantConnect.Algorithm.CSharp.Earnings
                     // stress-test request carries, so both planes describe the same shock width.
                     CornerSigma = Cfg.ThetaCornerSigma,
                     WingSigma = Cfg.ThetaWingSigma,
-                    GapWindowDays = Cfg.ThetaGapWindowDays
+                    GapWindowDays = Cfg.ThetaGapWindowDays,
+                    // Theta profile: Mind returns every near-optimal portfolio whose objective is
+                    // at least this fraction of the best book. 0 keeps the old single-book reply.
+                    PortfolioObjectiveFrac = UseThetaProfile(underlying) ? Cfg.ThetaPortfolioObjectiveFrac : 0.0
                 };
                 requestTargetPortfolios.Holdings.Add(PortfolioOptionHoldings(underlying));
                 
@@ -1625,7 +1855,7 @@ namespace QuantConnect.Algorithm.CSharp.Earnings
             }
 
             ApplySurface(equity, parameters, $"stream {e.SurfaceId}", raw: e.Kind == "raw",
-                execution: forExecution, risk: forRisk);
+                execution: forExecution, risk: forRisk, eventTime: ts);
             Log($"{Time} OnSurfaceStreamEvent: {equity} {e.SurfaceId} {e.Kind} {e.Status} " +
                 $"snap={e.TsSnap} tenors={parameters.Count} spot={e.Spot} -> " +
                 $"{(forExecution ? "execution" : "")}{(forExecution && forRisk ? "+" : "")}{(forRisk ? "risk" : "")}");
@@ -1672,7 +1902,10 @@ namespace QuantConnect.Algorithm.CSharp.Earnings
             // it into the risk store only while both roles share an id — with a distinct risk-surface-id
             // the risk state must come from its own feed, never from the execution stream.
             bool alsoRisk = !RiskSurfaceIsDistinct;
-            ApplySurface(underlying, responseParams, "ssvi calibration", raw: true, execution: true, risk: alsoRisk);
+            DateTime? responseTs = DateTime.TryParseExact(e.ResponseSSVICalibration.Ts, DatetTmeFmtProto,
+                CultureInfo.InvariantCulture, DateTimeStyles.None, out DateTime parsedTs) ? parsedTs : null;
+            ApplySurface(underlying, responseParams, "ssvi calibration", raw: true, execution: true, risk: alsoRisk,
+                eventTime: responseTs);
             if (!alsoRisk)
             {
                 LogOncePerDay($"RiskSurfaceSourceMissing:{underlying.Symbol.Value}",

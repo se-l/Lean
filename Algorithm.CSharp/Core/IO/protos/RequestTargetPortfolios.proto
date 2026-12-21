@@ -23,6 +23,9 @@ message TargetPortfolioPb {
   double equity = 7;
   // Total decomposed utility of the solver's book. `objective` is kept as the ranking field.
   double total_utility = 8;
+  // Utility breakdown of the solver's book, keyed by term name. Opaque to the consumer:
+  // the term set may grow or change, so Lean carries the map without hardcoding keys.
+  map<string, double> portfolio_utilities = 9;
 }
 
 // Which payout profile the caller wants. 0 is the pre-earnings vega-capture MILP, so an old
@@ -58,6 +61,9 @@ message RequestTargetPortfoliosPb {
   // Stress method used for the nested ResultStressTestDsPb. THETA_TARGET measures delta at the
   // solver's corner+ / corner- nodes; EARNINGS keeps the pre-earnings methodology.
   StressTestMethodPb stress_test_method = 16;
+  // Theta profile: return every near-optimal portfolio whose objective is at least this fraction
+  // of the best portfolio objective (e.g. 0.99). 0 = old single-portfolio behaviour.
+  double portfolio_objective_frac = 17;
 }
 
 message ResponseTargetPortfoliosPb {

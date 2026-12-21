@@ -102,7 +102,13 @@ namespace QuantConnect.Algorithm.CSharp.Core
                 hash = hash * 31 + kvp.Key.GetHashCode();
                 hash = hash * 31 + (long)kvp.Value;
             }
-            hash = hash * 31 + MarginalUtility.Count;
+            foreach (var kvp in MarginalUtility)
+            {
+                if (Underlying(kvp.Key.Symbol) != underlying) continue;
+                hash = hash * 31 + kvp.Key.Symbol.GetHashCode();
+                hash = hash * 31 + (long)kvp.Key.Quantity;
+                hash = hash * 31 + BitConverter.DoubleToInt64Bits(kvp.Value);
+            }
             // The profile selects the utility CLASS, so it is part of what is being cached.
             hash = hash * 31 + (UseThetaProfile(underlying) ? 1 : 0);
             return hash;

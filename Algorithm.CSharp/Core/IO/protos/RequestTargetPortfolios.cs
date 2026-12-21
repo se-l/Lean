@@ -27,7 +27,7 @@ namespace QuantConnect.Algorithm.CSharp.Core.IO {
             "Ch1SZXF1ZXN0VGFyZ2V0UG9ydGZvbGlvcy5wcm90bxIlUXVhbnRDb25uZWN0",
             "LkFsZ29yaXRobS5DU2hhcnAuQ29yZS5JTxoMQ29tbW9uLnByb3RvGhJTdHJl",
             "c3NUZXN0RHMucHJvdG8aHFJlcXVlc3RTU1ZJQ2FsaWJyYXRpb24ucHJvdG8i",
-            "lwUKEVRhcmdldFBvcnRmb2xpb1BiEhIKCnVuZGVybHlpbmcYASABKAkSWAoI",
+            "wQYKEVRhcmdldFBvcnRmb2xpb1BiEhIKCnVuZGVybHlpbmcYASABKAkSWAoI",
             "aG9sZGluZ3MYAiADKAsyRi5RdWFudENvbm5lY3QuQWxnb3JpdGhtLkNTaGFy",
             "cC5Db3JlLklPLlRhcmdldFBvcnRmb2xpb1BiLkhvbGRpbmdzRW50cnkSEQoJ",
             "b2JqZWN0aXZlGAMgASgBEk4KA2l2cxgEIAMoCzJBLlF1YW50Q29ubmVjdC5B",
@@ -37,45 +37,50 @@ namespace QuantConnect.Algorithm.CSharp.Core.IO {
             "ZXN0RHNQYhJnChBtYXJnaW5hbF91dGlsaXR5GAYgAygLMk0uUXVhbnRDb25u",
             "ZWN0LkFsZ29yaXRobS5DU2hhcnAuQ29yZS5JTy5UYXJnZXRQb3J0Zm9saW9Q",
             "Yi5NYXJnaW5hbFV0aWxpdHlFbnRyeRIOCgZlcXVpdHkYByABKAESFQoNdG90",
-            "YWxfdXRpbGl0eRgIIAEoARphCg1Ib2xkaW5nc0VudHJ5EgsKA2tleRgBIAEo",
-            "CRI/CgV2YWx1ZRgCIAEoCzIwLlF1YW50Q29ubmVjdC5BbGdvcml0aG0uQ1No",
-            "YXJwLkNvcmUuSU8uSG9sZGluZ1BiOgI4ARoqCghJdnNFbnRyeRILCgNrZXkY",
-            "ASABKAkSDQoFdmFsdWUYAiABKAE6AjgBGjYKFE1hcmdpbmFsVXRpbGl0eUVu",
-            "dHJ5EgsKA2tleRgBIAEoCRINCgV2YWx1ZRgCIAEoAToCOAEiwwYKGVJlcXVl",
-            "c3RUYXJnZXRQb3J0Zm9saW9zUGISCgoCdHMYASABKAkSEgoKdW5kZXJseWlu",
-            "ZxgCIAEoCRJgCghob2xkaW5ncxgDIAMoCzJOLlF1YW50Q29ubmVjdC5BbGdv",
-            "cml0aG0uQ1NoYXJwLkNvcmUuSU8uUmVxdWVzdFRhcmdldFBvcnRmb2xpb3NQ",
-            "Yi5Ib2xkaW5nc0VudHJ5El4KEW1hcmtldF9kYXRhX3NuYXBzGAQgAygLMkMu",
-            "UXVhbnRDb25uZWN0LkFsZ29yaXRobS5DU2hhcnAuQ29yZS5JTy5NYXJrZXRE",
-            "YXRhU25hcEJ5VW5kZXJseWluZ1BiEhMKC25fY29udHJhY3RzGAUgASgFEkMK",
-            "BnBhcmFtcxgGIAMoCzIzLlF1YW50Q29ubmVjdC5BbGdvcml0aG0uQ1NoYXJw",
-            "LkNvcmUuSU8uU1NWSVBhcmFtc1BiEhYKDnNjb3BlZF9zeW1ib2xzGAcgAygJ",
-            "EkQKCWFsZ29fbW9kZRgIIAEoDjIxLlF1YW50Q29ubmVjdC5BbGdvcml0aG0u",
-            "Q1NoYXJwLkNvcmUuSU8uQWxnb01vZGVQYhJBCgdwcm9maWxlGAkgASgOMjAu",
-            "UXVhbnRDb25uZWN0LkFsZ29yaXRobS5DU2hhcnAuQ29yZS5JTy5Qcm9maWxl",
-            "UGISGwoTdGhldGFfbWFyZ2luX2J1ZGdldBgKIAEoARIZChF0aGV0YV9tYXJn",
-            "aW5fc2NhbhgLIAEoARIUCgxjb3JuZXJfc2lnbWEYDCABKAESEgoKd2luZ19z",
-            "aWdtYRgNIAEoARIXCg9nYXBfd2luZG93X2RheXMYDiABKAUSFAoMbl9wb3J0",
-            "Zm9saW9zGA8gASgFElUKEnN0cmVzc190ZXN0X21ldGhvZBgQIAEoDjI5LlF1",
-            "YW50Q29ubmVjdC5BbGdvcml0aG0uQ1NoYXJwLkNvcmUuSU8uU3RyZXNzVGVz",
-            "dE1ldGhvZFBiGmEKDUhvbGRpbmdzRW50cnkSCwoDa2V5GAEgASgJEj8KBXZh",
-            "bHVlGAIgASgLMjAuUXVhbnRDb25uZWN0LkFsZ29yaXRobS5DU2hhcnAuQ29y",
-            "ZS5JTy5Ib2xkaW5nUGI6AjgBIusCChpSZXNwb25zZVRhcmdldFBvcnRmb2xp",
-            "b3NQYhIKCgJ0cxgBIAEoCRISCgp1bmRlcmx5aW5nGAIgASgJElMKEXRhcmdl",
-            "dF9wb3J0Zm9saW9zGAMgAygLMjguUXVhbnRDb25uZWN0LkFsZ29yaXRobS5D",
-            "U2hhcnAuQ29yZS5JTy5UYXJnZXRQb3J0Zm9saW9QYhIcChRpc19sYXN0X3Ry",
-            "YW5zbWlzc2lvbhgEIAEoCBISCgplbGFwc2VkX21zGAUgASgNEkEKB3Byb2Zp",
-            "bGUYBiABKA4yMC5RdWFudENvbm5lY3QuQWxnb3JpdGhtLkNTaGFycC5Db3Jl",
-            "LklPLlByb2ZpbGVQYhJVChJzdHJlc3NfdGVzdF9tZXRob2QYByABKA4yOS5R",
-            "dWFudENvbm5lY3QuQWxnb3JpdGhtLkNTaGFycC5Db3JlLklPLlN0cmVzc1Rl",
-            "c3RNZXRob2RQYhIMCgRzcG90GAggASgBKjAKCVByb2ZpbGVQYhIQCgxWRUdB",
-            "X0NBUFRVUkUQABIRCg1USEVUQV9DQVBUVVJFEAFCKKoCJVF1YW50Q29ubmVj",
-            "dC5BbGdvcml0aG0uQ1NoYXJwLkNvcmUuSU9iBnByb3RvMw=="));
+            "YWxfdXRpbGl0eRgIIAEoARJtChNwb3J0Zm9saW9fdXRpbGl0aWVzGAkgAygL",
+            "MlAuUXVhbnRDb25uZWN0LkFsZ29yaXRobS5DU2hhcnAuQ29yZS5JTy5UYXJn",
+            "ZXRQb3J0Zm9saW9QYi5Qb3J0Zm9saW9VdGlsaXRpZXNFbnRyeRphCg1Ib2xk",
+            "aW5nc0VudHJ5EgsKA2tleRgBIAEoCRI/CgV2YWx1ZRgCIAEoCzIwLlF1YW50",
+            "Q29ubmVjdC5BbGdvcml0aG0uQ1NoYXJwLkNvcmUuSU8uSG9sZGluZ1BiOgI4",
+            "ARoqCghJdnNFbnRyeRILCgNrZXkYASABKAkSDQoFdmFsdWUYAiABKAE6AjgB",
+            "GjYKFE1hcmdpbmFsVXRpbGl0eUVudHJ5EgsKA2tleRgBIAEoCRINCgV2YWx1",
+            "ZRgCIAEoAToCOAEaOQoXUG9ydGZvbGlvVXRpbGl0aWVzRW50cnkSCwoDa2V5",
+            "GAEgASgJEg0KBXZhbHVlGAIgASgBOgI4ASLlBgoZUmVxdWVzdFRhcmdldFBv",
+            "cnRmb2xpb3NQYhIKCgJ0cxgBIAEoCRISCgp1bmRlcmx5aW5nGAIgASgJEmAK",
+            "CGhvbGRpbmdzGAMgAygLMk4uUXVhbnRDb25uZWN0LkFsZ29yaXRobS5DU2hh",
+            "cnAuQ29yZS5JTy5SZXF1ZXN0VGFyZ2V0UG9ydGZvbGlvc1BiLkhvbGRpbmdz",
+            "RW50cnkSXgoRbWFya2V0X2RhdGFfc25hcHMYBCADKAsyQy5RdWFudENvbm5l",
+            "Y3QuQWxnb3JpdGhtLkNTaGFycC5Db3JlLklPLk1hcmtldERhdGFTbmFwQnlV",
+            "bmRlcmx5aW5nUGISEwoLbl9jb250cmFjdHMYBSABKAUSQwoGcGFyYW1zGAYg",
+            "AygLMjMuUXVhbnRDb25uZWN0LkFsZ29yaXRobS5DU2hhcnAuQ29yZS5JTy5T",
+            "U1ZJUGFyYW1zUGISFgoOc2NvcGVkX3N5bWJvbHMYByADKAkSRAoJYWxnb19t",
+            "b2RlGAggASgOMjEuUXVhbnRDb25uZWN0LkFsZ29yaXRobS5DU2hhcnAuQ29y",
+            "ZS5JTy5BbGdvTW9kZVBiEkEKB3Byb2ZpbGUYCSABKA4yMC5RdWFudENvbm5l",
+            "Y3QuQWxnb3JpdGhtLkNTaGFycC5Db3JlLklPLlByb2ZpbGVQYhIbChN0aGV0",
+            "YV9tYXJnaW5fYnVkZ2V0GAogASgBEhkKEXRoZXRhX21hcmdpbl9zY2FuGAsg",
+            "ASgBEhQKDGNvcm5lcl9zaWdtYRgMIAEoARISCgp3aW5nX3NpZ21hGA0gASgB",
+            "EhcKD2dhcF93aW5kb3dfZGF5cxgOIAEoBRIUCgxuX3BvcnRmb2xpb3MYDyAB",
+            "KAUSVQoSc3RyZXNzX3Rlc3RfbWV0aG9kGBAgASgOMjkuUXVhbnRDb25uZWN0",
+            "LkFsZ29yaXRobS5DU2hhcnAuQ29yZS5JTy5TdHJlc3NUZXN0TWV0aG9kUGIS",
+            "IAoYcG9ydGZvbGlvX29iamVjdGl2ZV9mcmFjGBEgASgBGmEKDUhvbGRpbmdz",
+            "RW50cnkSCwoDa2V5GAEgASgJEj8KBXZhbHVlGAIgASgLMjAuUXVhbnRDb25u",
+            "ZWN0LkFsZ29yaXRobS5DU2hhcnAuQ29yZS5JTy5Ib2xkaW5nUGI6AjgBIusC",
+            "ChpSZXNwb25zZVRhcmdldFBvcnRmb2xpb3NQYhIKCgJ0cxgBIAEoCRISCgp1",
+            "bmRlcmx5aW5nGAIgASgJElMKEXRhcmdldF9wb3J0Zm9saW9zGAMgAygLMjgu",
+            "UXVhbnRDb25uZWN0LkFsZ29yaXRobS5DU2hhcnAuQ29yZS5JTy5UYXJnZXRQ",
+            "b3J0Zm9saW9QYhIcChRpc19sYXN0X3RyYW5zbWlzc2lvbhgEIAEoCBISCgpl",
+            "bGFwc2VkX21zGAUgASgNEkEKB3Byb2ZpbGUYBiABKA4yMC5RdWFudENvbm5l",
+            "Y3QuQWxnb3JpdGhtLkNTaGFycC5Db3JlLklPLlByb2ZpbGVQYhJVChJzdHJl",
+            "c3NfdGVzdF9tZXRob2QYByABKA4yOS5RdWFudENvbm5lY3QuQWxnb3JpdGht",
+            "LkNTaGFycC5Db3JlLklPLlN0cmVzc1Rlc3RNZXRob2RQYhIMCgRzcG90GAgg",
+            "ASgBKjAKCVByb2ZpbGVQYhIQCgxWRUdBX0NBUFRVUkUQABIRCg1USEVUQV9D",
+            "QVBUVVJFEAFCKKoCJVF1YW50Q29ubmVjdC5BbGdvcml0aG0uQ1NoYXJwLkNv",
+            "cmUuSU9iBnByb3RvMw=="));
       descriptor = pbr::FileDescriptor.FromGeneratedCode(descriptorData,
           new pbr::FileDescriptor[] { global::QuantConnect.Algorithm.CSharp.Core.IO.CommonReflection.Descriptor, global::QuantConnect.Algorithm.CSharp.Core.IO.StressTestDsReflection.Descriptor, global::QuantConnect.Algorithm.CSharp.Core.IO.RequestSSVICalibrationReflection.Descriptor, },
           new pbr::GeneratedClrTypeInfo(new[] {typeof(global::QuantConnect.Algorithm.CSharp.Core.IO.ProfilePb), }, null, new pbr::GeneratedClrTypeInfo[] {
-            new pbr::GeneratedClrTypeInfo(typeof(global::QuantConnect.Algorithm.CSharp.Core.IO.TargetPortfolioPb), global::QuantConnect.Algorithm.CSharp.Core.IO.TargetPortfolioPb.Parser, new[]{ "Underlying", "Holdings", "Objective", "Ivs", "ResultStressTestDs", "MarginalUtility", "Equity", "TotalUtility" }, null, null, null, new pbr::GeneratedClrTypeInfo[] { null, null, null, }),
-            new pbr::GeneratedClrTypeInfo(typeof(global::QuantConnect.Algorithm.CSharp.Core.IO.RequestTargetPortfoliosPb), global::QuantConnect.Algorithm.CSharp.Core.IO.RequestTargetPortfoliosPb.Parser, new[]{ "Ts", "Underlying", "Holdings", "MarketDataSnaps", "NContracts", "Params", "ScopedSymbols", "AlgoMode", "Profile", "ThetaMarginBudget", "ThetaMarginScan", "CornerSigma", "WingSigma", "GapWindowDays", "NPortfolios", "StressTestMethod" }, null, null, null, new pbr::GeneratedClrTypeInfo[] { null, }),
+            new pbr::GeneratedClrTypeInfo(typeof(global::QuantConnect.Algorithm.CSharp.Core.IO.TargetPortfolioPb), global::QuantConnect.Algorithm.CSharp.Core.IO.TargetPortfolioPb.Parser, new[]{ "Underlying", "Holdings", "Objective", "Ivs", "ResultStressTestDs", "MarginalUtility", "Equity", "TotalUtility", "PortfolioUtilities" }, null, null, null, new pbr::GeneratedClrTypeInfo[] { null, null, null, null, }),
+            new pbr::GeneratedClrTypeInfo(typeof(global::QuantConnect.Algorithm.CSharp.Core.IO.RequestTargetPortfoliosPb), global::QuantConnect.Algorithm.CSharp.Core.IO.RequestTargetPortfoliosPb.Parser, new[]{ "Ts", "Underlying", "Holdings", "MarketDataSnaps", "NContracts", "Params", "ScopedSymbols", "AlgoMode", "Profile", "ThetaMarginBudget", "ThetaMarginScan", "CornerSigma", "WingSigma", "GapWindowDays", "NPortfolios", "StressTestMethod", "PortfolioObjectiveFrac" }, null, null, null, new pbr::GeneratedClrTypeInfo[] { null, }),
             new pbr::GeneratedClrTypeInfo(typeof(global::QuantConnect.Algorithm.CSharp.Core.IO.ResponseTargetPortfoliosPb), global::QuantConnect.Algorithm.CSharp.Core.IO.ResponseTargetPortfoliosPb.Parser, new[]{ "Ts", "Underlying", "TargetPortfolios", "IsLastTransmission", "ElapsedMs", "Profile", "StressTestMethod", "Spot" }, null, null, null, null)
           }));
     }
@@ -137,6 +142,7 @@ namespace QuantConnect.Algorithm.CSharp.Core.IO {
       marginalUtility_ = other.marginalUtility_.Clone();
       equity_ = other.equity_;
       totalUtility_ = other.totalUtility_;
+      portfolioUtilities_ = other.portfolioUtilities_.Clone();
       _unknownFields = pb::UnknownFieldSet.Clone(other._unknownFields);
     }
 
@@ -250,6 +256,21 @@ namespace QuantConnect.Algorithm.CSharp.Core.IO {
       }
     }
 
+    /// <summary>Field number for the "portfolio_utilities" field.</summary>
+    public const int PortfolioUtilitiesFieldNumber = 9;
+    private static readonly pbc::MapField<string, double>.Codec _map_portfolioUtilities_codec
+        = new pbc::MapField<string, double>.Codec(pb::FieldCodec.ForString(10, ""), pb::FieldCodec.ForDouble(17, 0D), 74);
+    private readonly pbc::MapField<string, double> portfolioUtilities_ = new pbc::MapField<string, double>();
+    /// <summary>
+    /// Utility breakdown of the solver's book, keyed by term name. Opaque to the consumer:
+    /// the term set may grow or change, so Lean carries the map without hardcoding keys.
+    /// </summary>
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public pbc::MapField<string, double> PortfolioUtilities {
+      get { return portfolioUtilities_; }
+    }
+
     [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
     [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
     public override bool Equals(object other) {
@@ -273,6 +294,7 @@ namespace QuantConnect.Algorithm.CSharp.Core.IO {
       if (!MarginalUtility.Equals(other.MarginalUtility)) return false;
       if (!pbc::ProtobufEqualityComparers.BitwiseDoubleEqualityComparer.Equals(Equity, other.Equity)) return false;
       if (!pbc::ProtobufEqualityComparers.BitwiseDoubleEqualityComparer.Equals(TotalUtility, other.TotalUtility)) return false;
+      if (!PortfolioUtilities.Equals(other.PortfolioUtilities)) return false;
       return Equals(_unknownFields, other._unknownFields);
     }
 
@@ -288,6 +310,7 @@ namespace QuantConnect.Algorithm.CSharp.Core.IO {
       hash ^= MarginalUtility.GetHashCode();
       if (Equity != 0D) hash ^= pbc::ProtobufEqualityComparers.BitwiseDoubleEqualityComparer.GetHashCode(Equity);
       if (TotalUtility != 0D) hash ^= pbc::ProtobufEqualityComparers.BitwiseDoubleEqualityComparer.GetHashCode(TotalUtility);
+      hash ^= PortfolioUtilities.GetHashCode();
       if (_unknownFields != null) {
         hash ^= _unknownFields.GetHashCode();
       }
@@ -329,6 +352,7 @@ namespace QuantConnect.Algorithm.CSharp.Core.IO {
         output.WriteRawTag(65);
         output.WriteDouble(TotalUtility);
       }
+      portfolioUtilities_.WriteTo(output, _map_portfolioUtilities_codec);
       if (_unknownFields != null) {
         _unknownFields.WriteTo(output);
       }
@@ -362,6 +386,7 @@ namespace QuantConnect.Algorithm.CSharp.Core.IO {
         output.WriteRawTag(65);
         output.WriteDouble(TotalUtility);
       }
+      portfolioUtilities_.WriteTo(ref output, _map_portfolioUtilities_codec);
       if (_unknownFields != null) {
         _unknownFields.WriteTo(ref output);
       }
@@ -390,6 +415,7 @@ namespace QuantConnect.Algorithm.CSharp.Core.IO {
       if (TotalUtility != 0D) {
         size += 1 + 8;
       }
+      size += portfolioUtilities_.CalculateSize(_map_portfolioUtilities_codec);
       if (_unknownFields != null) {
         size += _unknownFields.CalculateSize();
       }
@@ -423,6 +449,7 @@ namespace QuantConnect.Algorithm.CSharp.Core.IO {
       if (other.TotalUtility != 0D) {
         TotalUtility = other.TotalUtility;
       }
+      portfolioUtilities_.Add(other.portfolioUtilities_);
       _unknownFields = pb::UnknownFieldSet.MergeFrom(_unknownFields, other._unknownFields);
     }
 
@@ -473,6 +500,10 @@ namespace QuantConnect.Algorithm.CSharp.Core.IO {
             TotalUtility = input.ReadDouble();
             break;
           }
+          case 74: {
+            portfolioUtilities_.AddEntriesFrom(input, _map_portfolioUtilities_codec);
+            break;
+          }
         }
       }
     #endif
@@ -521,6 +552,10 @@ namespace QuantConnect.Algorithm.CSharp.Core.IO {
           }
           case 65: {
             TotalUtility = input.ReadDouble();
+            break;
+          }
+          case 74: {
+            portfolioUtilities_.AddEntriesFrom(ref input, _map_portfolioUtilities_codec);
             break;
           }
         }
@@ -580,6 +615,7 @@ namespace QuantConnect.Algorithm.CSharp.Core.IO {
       gapWindowDays_ = other.gapWindowDays_;
       nPortfolios_ = other.nPortfolios_;
       stressTestMethod_ = other.stressTestMethod_;
+      portfolioObjectiveFrac_ = other.portfolioObjectiveFrac_;
       _unknownFields = pb::UnknownFieldSet.Clone(other._unknownFields);
     }
 
@@ -795,6 +831,22 @@ namespace QuantConnect.Algorithm.CSharp.Core.IO {
       }
     }
 
+    /// <summary>Field number for the "portfolio_objective_frac" field.</summary>
+    public const int PortfolioObjectiveFracFieldNumber = 17;
+    private double portfolioObjectiveFrac_;
+    /// <summary>
+    /// Theta profile: return every near-optimal portfolio whose objective is at least this fraction
+    /// of the best portfolio objective (e.g. 0.99). 0 = old single-portfolio behaviour.
+    /// </summary>
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public double PortfolioObjectiveFrac {
+      get { return portfolioObjectiveFrac_; }
+      set {
+        portfolioObjectiveFrac_ = value;
+      }
+    }
+
     [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
     [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
     public override bool Equals(object other) {
@@ -826,6 +878,7 @@ namespace QuantConnect.Algorithm.CSharp.Core.IO {
       if (GapWindowDays != other.GapWindowDays) return false;
       if (NPortfolios != other.NPortfolios) return false;
       if (StressTestMethod != other.StressTestMethod) return false;
+      if (!pbc::ProtobufEqualityComparers.BitwiseDoubleEqualityComparer.Equals(PortfolioObjectiveFrac, other.PortfolioObjectiveFrac)) return false;
       return Equals(_unknownFields, other._unknownFields);
     }
 
@@ -849,6 +902,7 @@ namespace QuantConnect.Algorithm.CSharp.Core.IO {
       if (GapWindowDays != 0) hash ^= GapWindowDays.GetHashCode();
       if (NPortfolios != 0) hash ^= NPortfolios.GetHashCode();
       if (StressTestMethod != global::QuantConnect.Algorithm.CSharp.Core.IO.StressTestMethodPb.Earnings) hash ^= StressTestMethod.GetHashCode();
+      if (PortfolioObjectiveFrac != 0D) hash ^= pbc::ProtobufEqualityComparers.BitwiseDoubleEqualityComparer.GetHashCode(PortfolioObjectiveFrac);
       if (_unknownFields != null) {
         hash ^= _unknownFields.GetHashCode();
       }
@@ -919,6 +973,10 @@ namespace QuantConnect.Algorithm.CSharp.Core.IO {
         output.WriteRawTag(128, 1);
         output.WriteEnum((int) StressTestMethod);
       }
+      if (PortfolioObjectiveFrac != 0D) {
+        output.WriteRawTag(137, 1);
+        output.WriteDouble(PortfolioObjectiveFrac);
+      }
       if (_unknownFields != null) {
         _unknownFields.WriteTo(output);
       }
@@ -981,6 +1039,10 @@ namespace QuantConnect.Algorithm.CSharp.Core.IO {
         output.WriteRawTag(128, 1);
         output.WriteEnum((int) StressTestMethod);
       }
+      if (PortfolioObjectiveFrac != 0D) {
+        output.WriteRawTag(137, 1);
+        output.WriteDouble(PortfolioObjectiveFrac);
+      }
       if (_unknownFields != null) {
         _unknownFields.WriteTo(ref output);
       }
@@ -1030,6 +1092,9 @@ namespace QuantConnect.Algorithm.CSharp.Core.IO {
       }
       if (StressTestMethod != global::QuantConnect.Algorithm.CSharp.Core.IO.StressTestMethodPb.Earnings) {
         size += 2 + pb::CodedOutputStream.ComputeEnumSize((int) StressTestMethod);
+      }
+      if (PortfolioObjectiveFrac != 0D) {
+        size += 2 + 8;
       }
       if (_unknownFields != null) {
         size += _unknownFields.CalculateSize();
@@ -1082,6 +1147,9 @@ namespace QuantConnect.Algorithm.CSharp.Core.IO {
       }
       if (other.StressTestMethod != global::QuantConnect.Algorithm.CSharp.Core.IO.StressTestMethodPb.Earnings) {
         StressTestMethod = other.StressTestMethod;
+      }
+      if (other.PortfolioObjectiveFrac != 0D) {
+        PortfolioObjectiveFrac = other.PortfolioObjectiveFrac;
       }
       _unknownFields = pb::UnknownFieldSet.MergeFrom(_unknownFields, other._unknownFields);
     }
@@ -1162,6 +1230,10 @@ namespace QuantConnect.Algorithm.CSharp.Core.IO {
             StressTestMethod = (global::QuantConnect.Algorithm.CSharp.Core.IO.StressTestMethodPb) input.ReadEnum();
             break;
           }
+          case 137: {
+            PortfolioObjectiveFrac = input.ReadDouble();
+            break;
+          }
         }
       }
     #endif
@@ -1239,6 +1311,10 @@ namespace QuantConnect.Algorithm.CSharp.Core.IO {
           }
           case 128: {
             StressTestMethod = (global::QuantConnect.Algorithm.CSharp.Core.IO.StressTestMethodPb) input.ReadEnum();
+            break;
+          }
+          case 137: {
+            PortfolioObjectiveFrac = input.ReadDouble();
             break;
           }
         }

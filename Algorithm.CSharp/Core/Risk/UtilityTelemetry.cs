@@ -25,6 +25,7 @@ namespace QuantConnect.Algorithm.CSharp.Core.Risk
         {
             "Utility", "UtilityTargetHoldings", "UtilityCapitalCostPerDay", "UtilityEquityPosition",
             "UtilityGamma", "UtilityTransactionCosts", "UtilityRiskScenario",
+            "UtilityMindMarginal", "UtilityVega",
         };
 
         /// <summary>
