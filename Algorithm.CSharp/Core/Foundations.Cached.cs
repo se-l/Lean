@@ -15,6 +15,8 @@ namespace QuantConnect.Algorithm.CSharp.Core
         // Cached Methods
         /// <summary>Symbols with a hedge submission between the ticket check and the order call.</summary>
         private readonly HashSet<Symbol> hedgeSubmitting = new();
+        /// <summary>High-water spread fraction per resting equity hedge ticket (aggressiveness achieved).</summary>
+        private readonly Dictionary<int, decimal> _hedgeBestSpreadFraction = new();
 
         public VoidArg1Function<Symbol> HedgeOptionWithUnderlying;
         public Func<Symbol, int, Resolution, IEnumerable<TradeBar>> HistoryWrap;
@@ -412,13 +414,14 @@ namespace QuantConnect.Algorithm.CSharp.Core
                 mode = EquityHedgeMode.MidPrice;
             }
 
+            decimal price;
             switch (orderType)
             {
                 case OrderType.Market:
                     return MidPrice(equity.Symbol);
 
                 case OrderType.Limit:
-                    return (mode, direction) switch
+                    price = (mode, direction) switch
                     {
                         //// Aggressively limit order at worst price like a market order.
                         (EquityHedgeMode.Agressive, OrderDirection.Buy) => equity.AskPrice,
@@ -428,39 +431,115 @@ namespace QuantConnect.Algorithm.CSharp.Core
                         (EquityHedgeMode.Passive, OrderDirection.Buy) => equity.BidPrice + 0.01m,
                         (EquityHedgeMode.Passive, OrderDirection.Sell) => equity.AskPrice - 0.01m,
 
-                        // Micro price: fair-value lean inside the spread, then monotone toward the
-                        // touch. The ticket price is the ratchet, so an update only ever crosses
-                        // more of the spread, never gives back a tick it already paid.
-                        (EquityHedgeMode.MicroPrice, _) => EquityHedgeMicroPriceLimit(equity, direction, ticket),
+                        // Micro price: fair-value lean inside the spread. Monotonicity (never more
+                        // passive than the resting ticket) is enforced centrally below.
+                        (EquityHedgeMode.MicroPrice, _) => EquityHedgeMicroPriceLimit(equity, direction),
 
                         (EquityHedgeMode.FillRace, _) => EquityHedgeFillRaceLimit(equity, direction, ticket),
 
                         _ => MidPrice(equity.Symbol)  // During Simulation, above is good. During real trading, high-delta options appear to be typically filled just before a small jump in the opposite direction. Bad.
                     };
+                    break;
                 default:
                     return 0;
             }
+            return ApplyEquityHedgePriceFloor(equity, direction, quantity, ticket, price);
         }
 
         /// <summary>
-        /// Limit price for the micro-price hedge. Anchors on the current micro price, clamped inside
-        /// the quote, then ratchets: a buy never lowers its resting price and a sell never raises it.
-        /// Updates are therefore only ever more aggressive; a quote moving away keeps the price that
-        /// was already paid for. <paramref name="ticket"/> is null on the first submission, which is
-        /// where "starts at the micro price" comes from.
+        /// Limit price for the micro-price hedge: anchors on the current micro price, clamped inside
+        /// the quote. <paramref name="ticket"/> ratchet lives in <see cref="ApplyEquityHedgePriceFloor"/>.
         /// </summary>
-        private decimal EquityHedgeMicroPriceLimit(Equity equity, OrderDirection direction, OrderTicket? ticket)
+        private decimal EquityHedgeMicroPriceLimit(Equity equity, OrderDirection direction)
         {
             decimal micro = MicroPrice(equity.Symbol);
-            micro = direction == OrderDirection.Buy
+            return direction == OrderDirection.Buy
                 ? Math.Min(micro, equity.AskPrice)
                 : Math.Max(micro, equity.BidPrice);
+        }
 
-            if (ticket != null)
+        /// <summary>
+        /// Make a resting equity hedge limit order monotone: it may only stay or become more
+        /// aggressive. The order's spread fraction (0 = own touch, 0.5 = mid, 1 = crossing the far
+        /// touch) is a per-ticket high-water mark, so when the quote moves away the order is
+        /// re-priced to at least the best fraction it ever achieved. The resting price is also an
+        /// absolute floor (buy) / ceiling (sell). This is applied to every pricing mode so neither
+        /// MicroPrice nor FillRace (nor Mid/Passive) can hand back a more passive level or leave a
+        /// stale price outside the spread. <paramref name="ticket"/> is null on first submission.
+        /// </summary>
+        private decimal ApplyEquityHedgePriceFloor(Equity equity, OrderDirection direction,
+                                                   decimal quantity, OrderTicket? ticket, decimal price)
+        {
+            decimal tick = TickSize(equity.Symbol);
+            if (tick > 0)
             {
-                micro = RatchetAggressive(micro, ticket.Get(OrderField.LimitPrice), direction);
+                price = RoundTick(price, tick, ceil: direction == OrderDirection.Buy);
             }
-            return micro;
+            if (ticket == null) return price;
+
+            bool sameSide = ticket.Quantity == 0 || Math.Sign(quantity) == Math.Sign(ticket.Quantity);
+            if (!sameSide)
+            {
+                // Direction flip: the old side's floor does not apply; start fresh.
+                _hedgeBestSpreadFraction.Remove(ticket.OrderId);
+                RememberHedgeSpreadFraction(ticket, equity, direction, price);
+                return price;
+            }
+
+            decimal resting = ticket.Get(OrderField.LimitPrice);
+            if (resting > 0)
+            {
+                price = RatchetAggressive(price, resting, direction);
+            }
+
+            if (equity.BidPrice > 0 && equity.AskPrice > equity.BidPrice)
+            {
+                decimal fraction = SpreadFraction(equity.BidPrice, equity.AskPrice, direction, price);
+                if (_hedgeBestSpreadFraction.TryGetValue(ticket.OrderId, out decimal best))
+                {
+                    fraction = Math.Max(fraction, best);
+                }
+                _hedgeBestSpreadFraction[ticket.OrderId] = fraction;
+                decimal floorPrice = SpreadFractionPrice(equity.BidPrice, equity.AskPrice, direction, fraction, tick);
+                price = direction == OrderDirection.Buy
+                    ? Math.Max(price, floorPrice)
+                    : Math.Min(price, floorPrice);
+                price = direction == OrderDirection.Buy
+                    ? Math.Min(price, equity.AskPrice)
+                    : Math.Max(price, equity.BidPrice);
+            }
+            return price;
+        }
+
+        /// <summary>Record the initial spread fraction of a new hedge ticket.</summary>
+        private void RememberHedgeSpreadFraction(OrderTicket ticket, Equity equity,
+                                                 OrderDirection direction, decimal price)
+        {
+            if (ticket == null || equity == null) return;
+            if (equity.BidPrice <= 0 || equity.AskPrice <= equity.BidPrice) return;
+            _hedgeBestSpreadFraction[ticket.OrderId] =
+                SpreadFraction(equity.BidPrice, equity.AskPrice, direction, price);
+        }
+
+        /// <summary>Spread fraction: 0 = own touch (bid buy / ask sell), 0.5 = mid, 1 = far touch.</summary>
+        private static decimal SpreadFraction(decimal bid, decimal ask, OrderDirection direction, decimal price)
+        {
+            decimal spread = ask - bid;
+            if (spread <= 0) return 0m;
+            decimal fraction = direction == OrderDirection.Buy ? (price - bid) / spread : (ask - price) / spread;
+            return Math.Min(Math.Max(fraction, 0m), 1m);
+        }
+
+        /// <summary>Price at a spread fraction, rounded to the aggressive side and clamped to the quote.</summary>
+        private static decimal SpreadFractionPrice(decimal bid, decimal ask, OrderDirection direction,
+                                                   decimal fraction, decimal tick)
+        {
+            decimal spread = ask - bid;
+            decimal raw = direction == OrderDirection.Buy
+                ? bid + fraction * spread
+                : ask - fraction * spread;
+            decimal price = tick > 0 ? RoundTick(raw, tick, ceil: direction == OrderDirection.Buy) : raw;
+            return direction == OrderDirection.Buy ? Math.Min(price, ask) : Math.Max(price, bid);
         }
 
         private IEnumerable<TradeBar> GetHistoryWrap(Symbol symbol, int periods, Resolution resolution

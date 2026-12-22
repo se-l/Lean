@@ -12,6 +12,7 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Linq;
+using System.Threading;
 using static QuantConnect.Algorithm.CSharp.Core.Statics;
 
 namespace QuantConnect.Algorithm.CSharp.Core.Pricing
@@ -55,6 +56,8 @@ namespace QuantConnect.Algorithm.CSharp.Core.Pricing
         /// </summary>
         private sealed class SweepState
         {
+            public Symbol Symbol;
+            public OrderDirection Direction;
             public DateTime StartTime;
             public TimeSpan Duration;
             public double IvStart;       // frozen: IV(favourable(near touch, surface price)) at start
@@ -64,6 +67,28 @@ namespace QuantConnect.Algorithm.CSharp.Core.Pricing
             // whose risk-scenario term comes straight back into this sweep; the re-entrant call has to
             // see the state and return it, not treat it as stale and build another one.
             public bool IsPricing;
+
+            // Last SweepRatio diagnostic snapshot, written on every quote for the SweepIV log line.
+            public double LastRatio;
+            public double LastRangeUsd;
+            public double LastDepthUsd;
+            public double LastRemainingUsd;
+            public double LastFrontierUsd;
+            public double LastCatchUpUsdPerSec;
+            public string LastMode = "";
+            public string LastLoggedMode = "";
+            public long LastFrontierId;
+            public DateTime LastFrontierStart;
+            public double LastF0Usd;
+            public double LastPaceUsdPerSec;
+            public double LastRefUtilityUsd;
+            public double LastFloorUsd;
+            public double LastFrontierAtEntryUsd;
+            public double LastGapUsd;
+            public double LastGap0Usd;
+            public double LastTauSeconds;
+            public double LastActivationSec;
+            public long FrontierId;
 
             // Curve memo: price/target are functions of (ivNow, ivTarget) and the frozen anchor vega.
             // Recomputing them every second for a 30-minute linear walk is pure waste; the ratio that
@@ -75,8 +100,34 @@ namespace QuantConnect.Algorithm.CSharp.Core.Pricing
             public double LastCurveIvTarget;
         }
 
+        /// <summary>
+        /// Shared USD sweep frontier for one (underlying, direction). F(t) starts at the highest
+        /// anchor utility of the initial batch and declines at the scheduled USD pace of a reference
+        /// contract. Existing orders track F(t); a late entrant with a higher remaining utility uses
+        /// proportional catch-up (time constant <see cref="FoundationsConfig.SweepCatchUpTauSeconds"/>)
+        /// instead of resetting the frontier or jumping the spread. Removed when no live option
+        /// tickets remain for the underlying/direction so a fresh batch starts a fresh frontier.
+        /// </summary>
+        private sealed class SweepFrontierState
+        {
+            public long Id;
+            public Symbol Underlying;
+            public OrderDirection Direction;
+            public DateTime StartTime;
+            public double F0Usd;
+            public double FloorUsd;
+            public double PaceUsdPerSec;
+            public bool PaceSet;
+            public double ReferenceUtilityUsd;
+            public DateTime LastAccessTime;
+            public bool FloorLogged;
+        }
+
+        private long _nextFrontierId;
+
         // Concurrent: the pricing path quotes contracts in parallel and ClearSweep runs on order events.
         private readonly ConcurrentDictionary<(Symbol Symbol, OrderDirection Direction), SweepState> _sweeps = new();
+        private readonly ConcurrentDictionary<(Symbol Underlying, OrderDirection Direction), SweepFrontierState> _sweepFrontiers = new();
         private readonly ConcurrentDictionary<(Symbol, DateTime), double> _vegaByBar = new();
 
         // Two throttles for the sweep's diagnostics: one line per contract per minute saying WHY a
@@ -214,15 +265,25 @@ namespace QuantConnect.Algorithm.CSharp.Core.Pricing
             var curve = ComputeSweepCurve(option, direction);
 
             var (juliaCalls, juliaMs) = RustPricingPool.Delta(juliaCallsBefore, juliaMsBefore);
-            // The clock is the first thing to look at when a sweep pays too much spread: ratio is
-            // elapsed/duration, so a start time that predates the order means the clock ran without one.
-            string clock = _sweeps.TryGetValue((option.Symbol, direction), out SweepState state)
-                ? $"clock={(_algo.Time - state.StartTime).ToString(@"hh\:mm\:ss")}/{state.Duration} start={state.StartTime:HH:mm:ss} live={LiveTicket(option.Symbol) != null}"
-                : "clock=none";
+            string clock = "clock=none";
+            string frontier = "";
+            if (_sweeps.TryGetValue((option.Symbol, direction), out SweepState state))
+            {
+                clock = $"clock={(_algo.Time - state.StartTime).ToString(@"hh\:mm\:ss")}/{state.Duration} start={state.StartTime:HH:mm:ss} live={LiveTicket(option.Symbol) != null}";
+                frontier = $" uUsd={state.UtilityStart:0.00} rangeUsd={state.LastRangeUsd:0.00} depthUsd={state.LastDepthUsd:0.00} " +
+                           $"remainingUsd={state.LastRemainingUsd:0.00} frontierUsd={state.LastFrontierUsd:0.00} " +
+                           $"catchUpUsdPerSec={state.LastCatchUpUsdPerSec:0.000} mode={state.LastMode} " +
+                           $"frontierId={state.LastFrontierId} frontierStart={state.LastFrontierStart:HH:mm:ss} " +
+                           $"frontierAgeSec={(state.LastFrontierStart == default ? 0 : (_algo.Time - state.LastFrontierStart).TotalSeconds):0.0} " +
+                           $"f0Usd={state.LastF0Usd:0.00} paceUsdPerSec={state.LastPaceUsdPerSec:0.000000} " +
+                           $"refUsd={state.LastRefUtilityUsd:0.00} floorUsd={state.LastFloorUsd:0.00} " +
+                           $"entryFUsd={state.LastFrontierAtEntryUsd:0.00} gapUsd={state.LastGapUsd:0.00} " +
+                           $"gap0Usd={state.LastGap0Usd:0.00} tauSec={state.LastTauSeconds:0.0} activationSec={state.LastActivationSec:0.0}";
+            }
             _algo.Log($"{_algo.Time} RiskScenarioHandler.SweepIV(): Sweeping {option.Symbol.Value}, direction={direction}, " +
                       (curve.HasValue
-                          ? $"targetIv={curve.Value.TargetIv:0.000}, entry={curve.Value.EntryPrice:0.0000}, target={curve.Value.TargetPrice:0.0000}, ratio={curve.Value.Ratio:0.000}, price={curve.Value.Price:0.0000}, {clock}"
-                          : $"no sweep (see the sweep source line for the reason), {clock}"));
+                          ? $"targetIv={curve.Value.TargetIv:0.000}, entry={curve.Value.EntryPrice:0.0000}, target={curve.Value.TargetPrice:0.0000}, ratio={curve.Value.Ratio:0.000}, price={curve.Value.Price:0.0000}, {clock}{frontier}"
+                          : $"no sweep (see the sweep source line for the reason), {clock}{frontier}"));
             _algo.Log($"{_algo.Time} RiskScenarioHandler.SweepIvTiming: {option.Symbol.Value}, {direction}, total={sw.ElapsedMilliseconds}ms, juliaCalls={juliaCalls}, juliaMs={juliaMs:0}");
             return curve;
         }
@@ -301,6 +362,36 @@ namespace QuantConnect.Algorithm.CSharp.Core.Pricing
             {
                 LogSweepNullReason(option, direction, $"fair value sits outside the touch (startIv={state.IvStart:0.000}, targetIv={ivTarget:0.000}) - not swept, resting at the anchor");
                 ivTarget = state.IvStart;
+                SweepFrontierState degenerateFrontier = GetOrRegisterFrontier(Underlying(option.Symbol), state.Direction, state);
+                lock (degenerateFrontier)
+                {
+                    double degenerateElapsed = Math.Max(0.0, (_algo.Time - degenerateFrontier.StartTime).TotalSeconds);
+                    state.LastMode = "degenerate";
+                    state.LastRangeUsd = 0;
+                    state.LastDepthUsd = 0;
+                    state.LastRemainingUsd = state.UtilityStart;
+                    state.LastFrontierId = degenerateFrontier.Id;
+                    state.LastFrontierStart = degenerateFrontier.StartTime;
+                    state.LastF0Usd = degenerateFrontier.F0Usd;
+                    state.LastPaceUsdPerSec = degenerateFrontier.PaceUsdPerSec;
+                    state.LastRefUtilityUsd = degenerateFrontier.ReferenceUtilityUsd;
+                    state.LastFloorUsd = degenerateFrontier.FloorUsd;
+                    state.LastFrontierUsd = Math.Max(degenerateFrontier.FloorUsd, degenerateFrontier.F0Usd - degenerateFrontier.PaceUsdPerSec * degenerateElapsed);
+                    state.LastCatchUpUsdPerSec = 0;
+                    state.LastFrontierAtEntryUsd = state.LastFrontierUsd;
+                    state.LastGapUsd = 0;
+                    state.LastGap0Usd = 0;
+                    state.LastTauSeconds = _algo.Cfg.SweepCatchUpTauSeconds;
+                    state.LastActivationSec = 0;
+                }
+                if (state.LastLoggedMode != "degenerate")
+                {
+                    state.LastLoggedMode = "degenerate";
+                    _algo.Log($"{_algo.Time} RiskScenarioHandler.SweepMode(): {option.Symbol.Value} {state.Direction} mode=degenerate " +
+                              $"start={state.StartTime:HH:mm:ss} frontierId={state.LastFrontierId} frontierStart={state.LastFrontierStart:HH:mm:ss} " +
+                              $"uUsd={state.UtilityStart:0.00} ratio=0.000 frontierUsd={state.LastFrontierUsd:0.00} f0Usd={state.LastF0Usd:0.00} " +
+                              $"paceUsdPerSec={state.LastPaceUsdPerSec:0.000000} refUsd={state.LastRefUtilityUsd:0.00} floorUsd={state.LastFloorUsd:0.00}");
+                }
             }
 
             double ratio = degenerate ? 0 : SweepRatio(state, option, ivTarget);
@@ -386,47 +477,311 @@ namespace QuantConnect.Algorithm.CSharp.Core.Pricing
         }
 
         /// <summary>
-        /// Sweep ratio for this contract at this instant.
+        /// Sweep ratio for this contract at this instant on the shared USD utility frontier.
         ///
-        /// Every contract sweeps on ITS OWN clock, r = elapsed / duration, and is additionally capped by
-        /// its equi-utility budget: the USD it can spend (100 * vega * |range|) buys at most that fraction
-        /// of its own IV range. Consequences:
-        ///   * at t = 0 every contract sits exactly on its frozen anchor (nothing jumps into the spread);
-        ///   * a contract whose utility budget is exhausted stops (utility 0 = the MinUtility boundary);
-        ///   * a contract that enters the sweep late starts at its anchor, not where its siblings are.
-        /// All quote in parallel - there is no gate.
+        /// Each order has anchor marginal utility u_i (USD per contract) and linear full-range cost
+        /// c_i = 100 * vega * |ivTarget - ivStart|. A batch has one frontier F(t) in USD: F(0) is
+        /// the highest anchor utility in the initial batch, and F declines at a scheduled USD pace
+        /// (c_ref / duration_ref) until the configured floor. An order's remaining utility is
+        /// R_i = u_i - d_i, where d_i is its USD sweep depth; its sweep ratio is r_i = d_i / c_i.
+        ///
+        ///   * waiting order (u_i below the frontier): rests at anchor until F crosses its u_i,
+        ///     then follows F exactly (R_i = F, r_i = 0 at activation);
+        ///   * caught-up order: follows F at the scheduled USD pace;
+        ///   * late entrant / price laggard (u_i above F on entry): catches up proportionally,
+        ///     gap(t) = gap(0) * exp(-t / tau), consuming v_F + gap/tau USD per second, so it
+        ///     reaches the common remaining utility without resetting the batch or jumping the spread.
+        ///
+        /// All active and unclamped orders therefore share remaining marginal utility F(t); the
+        /// full derivation, including why per-order fraction clocks are replaced by a USD pace,
+        /// is in the 2026-12-20 sweep-frontier design notes.
         /// </summary>
         private double SweepRatio(SweepState state, Option option, double ivTarget)
         {
+            state.LastRatio = 0;
+            state.LastRangeUsd = 0;
+            state.LastDepthUsd = 0;
+            state.LastRemainingUsd = state.UtilityStart;
+            state.LastFrontierUsd = 0;
+            state.LastCatchUpUsdPerSec = 0;
+            state.LastMode = "init";
+            state.LastGapUsd = 0;
+            state.LastGap0Usd = 0;
+            state.LastActivationSec = 0;
+            state.LastTauSeconds = _algo.Cfg.SweepCatchUpTauSeconds;
+            state.LastFrontierId = 0;
+            state.LastFrontierStart = default;
+            state.LastF0Usd = 0;
+            state.LastPaceUsdPerSec = 0;
+            state.LastRefUtilityUsd = 0;
+            state.LastFloorUsd = 0;
+            state.LastFrontierAtEntryUsd = 0;
+
             double range = ivTarget - state.IvStart;
             if (Math.Abs(range) < 1e-9)
             {
+                state.LastMode = "no-range";
                 return 0;   // no room between the anchor and the surface: nothing to sweep
             }
 
             double vega = VegaForBar(option.Symbol);
             if (!(vega > 0))
             {
+                state.LastMode = "no-vega";
                 return 0;
             }
 
-            // PACE comes from the schedule on THIS contract's own clock. The group max was removed: a
-            // contract that joined the sweep late inherited the group's elapsed fraction and crossed the
-            // entire spread on its first submission (NOW 270521C00180000: ratio=1.000 at entry). Group
-            // alignment is preserved downwards - a contract can never be swept ahead of its own clock.
-            double rOwn = ElapsedRatio(state);
-
-            // DEPTH comes from the equi-utility constraint: this contract's USD utility buys at most
-            // budgetFraction of its OWN range (100 * vega * |range| USD is what the whole range costs).
-            // A contract whose utility cannot pay for the full range stops early; the highest-utility
-            // contract runs the whole window. This is the same relation as the old
-            // `sweep_iv = scenario_iv + (util - utilBest)/vega`, expressed as a fraction so the schedule
-            // still decides the pace: at r = 0 every contract sits on its anchor, at r = 1 it is on its
-            // surface-capped target - unless its utility budget runs out first.
             double rangeUsd = 100.0 * vega * Math.Abs(range);
-            double budgetFraction = rangeUsd > 0 ? Math.Max(0.0, state.UtilityStart) / rangeUsd : 1.0;
+            if (!(rangeUsd > 0))
+            {
+                state.LastMode = "no-range-usd";
+                return 0;
+            }
 
-            return Math.Clamp(Math.Min(rOwn, budgetFraction), 0, 1);
+            Symbol underlying = Underlying(option.Symbol);
+            SweepFrontierState group = GetOrRegisterFrontier(underlying, state.Direction, state);
+
+            double ratio;
+            double depthUsd;
+            double remainingUsd;
+            double frontierUsd;
+            double catchUpRate;
+            string mode = "init";
+            double gap0 = 0;
+            double gap = 0;
+            double activationElapsed = 0;
+            double frontierAtEntry = 0;
+            double u = state.UtilityStart;
+
+            lock (group)
+            {
+                group.LastAccessTime = _algo.Time;
+
+                // Reference contract for the scheduled USD pace: the highest anchor-utility order in
+                // the initial batch. Only same-StartTime members may update it; a later entrant must
+                // not reset the on-going frontier.
+                bool pacePicked = false;
+                bool paceUpdated = false;
+                string paceReason = "";
+                if (!group.PaceSet && state.Duration > TimeSpan.Zero)
+                {
+                    group.PaceUsdPerSec = rangeUsd / state.Duration.TotalSeconds;
+                    group.PaceSet = true;
+                    group.ReferenceUtilityUsd = state.UtilityStart;
+                    pacePicked = true;
+                    paceReason = "first-pace";
+                }
+                else if (state.StartTime == group.StartTime
+                         && state.UtilityStart > group.ReferenceUtilityUsd
+                         && state.Duration > TimeSpan.Zero)
+                {
+                    double oldPace = group.PaceUsdPerSec;
+                    double oldRef = group.ReferenceUtilityUsd;
+                    group.PaceUsdPerSec = rangeUsd / state.Duration.TotalSeconds;
+                    group.ReferenceUtilityUsd = state.UtilityStart;
+                    paceUpdated = true;
+                    paceReason = $"ref-update(oldRefUsd={oldRef:0.0000},oldPaceUsdPerSec={oldPace:0.000000})";
+                }
+
+                if (state.StartTime == group.StartTime && state.UtilityStart > group.F0Usd)
+                {
+                    double oldF0 = group.F0Usd;
+                    group.F0Usd = state.UtilityStart;
+                    LogFrontier("Update", group,
+                        $"oldF0Usd={oldF0:0.0000} newF0Usd={group.F0Usd:0.0000} by={option.Symbol.Value} {state.Direction} start={state.StartTime:HH:mm:ss}");
+                }
+                if (pacePicked || paceUpdated)
+                {
+                    LogFrontier("Pace", group,
+                        $"reason={paceReason} by={option.Symbol.Value} {state.Direction} stateStart={state.StartTime:HH:mm:ss} rangeUsd={rangeUsd:0.00} durationSec={state.Duration.TotalSeconds:0.0}");
+                }
+
+                double elapsed = Math.Max(0.0, (_algo.Time - group.StartTime).TotalSeconds);
+                frontierUsd = Math.Max(group.FloorUsd, group.F0Usd - group.PaceUsdPerSec * elapsed);
+
+                double entryElapsed = Math.Max(0.0, (state.StartTime - group.StartTime).TotalSeconds);
+                frontierAtEntry = Math.Max(group.FloorUsd, group.F0Usd - group.PaceUsdPerSec * entryElapsed);
+
+                double tau = _algo.Cfg.SweepCatchUpTauSeconds;
+                double kappa = tau > 1e-9 ? 1.0 / tau : 0.0;
+
+                depthUsd = 0.0;
+                remainingUsd = u;
+                catchUpRate = 0.0;
+
+                if (u <= frontierAtEntry)
+                {
+                    // Below the current frontier: wait at anchor until F descends to u, then
+                    // follow F exactly (no catch-up needed). Negative/floor-blocked utilities
+                    // never activate.
+                    if (group.PaceUsdPerSec > 1e-12 && u > group.FloorUsd)
+                    {
+                        activationElapsed = (group.F0Usd - u) / group.PaceUsdPerSec;
+                        if (elapsed >= activationElapsed - 1e-9)
+                        {
+                            depthUsd = Math.Max(0.0, u - frontierUsd);
+                            remainingUsd = u - depthUsd;
+                            mode = "active";
+                        }
+                        else
+                        {
+                            mode = "waiting";
+                        }
+                    }
+                    else
+                    {
+                        mode = u <= group.FloorUsd ? "waiting-floor" : "waiting-nopace";
+                    }
+                }
+                else
+                {
+                    // u above F on entry: either the initial highest-utility order (gap 0) or a
+                    // late entrant (gap > 0). The gap decays exponentially: dR/dt = -v_F - gap/tau.
+                    double dt = Math.Max(0.0, (_algo.Time - state.StartTime).TotalSeconds);
+                    gap0 = u - frontierAtEntry;
+                    gap = kappa > 0.0 ? gap0 * Math.Exp(-kappa * dt) : gap0;
+                    remainingUsd = frontierUsd + gap;
+                    depthUsd = Math.Max(0.0, u - remainingUsd);
+                    catchUpRate = kappa * gap;
+                    mode = "catch-up";
+                }
+
+                double rawDepthUsd = depthUsd;
+                depthUsd = Math.Clamp(depthUsd, 0.0, rangeUsd);
+                ratio = Math.Clamp(depthUsd / rangeUsd, 0.0, 1.0);
+                depthUsd = ratio * rangeUsd;
+                remainingUsd = u - depthUsd;
+                if (ratio >= 1.0 - 1e-12)
+                {
+                    catchUpRate = 0.0;
+                    if (mode == "catch-up") mode = "catch-up-clamped";
+                    else if (mode == "active") mode = "active-clamped";
+                }
+                if (rawDepthUsd > rangeUsd + 1e-9)
+                {
+                    mode += "-capped";
+                }
+                if (!group.FloorLogged && frontierUsd <= group.FloorUsd + 1e-9 && group.PaceSet && state.StartTime == group.StartTime)
+                {
+                    group.FloorLogged = true;
+                    LogFrontier("Floor", group,
+                        $"elapsedSec={elapsed:0.0} frontierUsd={frontierUsd:0.00} at={option.Symbol.Value} {state.Direction} start={state.StartTime:HH:mm:ss}");
+                }
+            }
+
+            state.LastRatio = ratio;
+            state.LastRangeUsd = rangeUsd;
+            state.LastDepthUsd = depthUsd;
+            state.LastRemainingUsd = remainingUsd;
+            state.LastFrontierUsd = frontierUsd;
+            state.LastCatchUpUsdPerSec = catchUpRate;
+            state.LastMode = mode;
+            state.LastFrontierId = group.Id;
+            state.LastFrontierStart = group.StartTime;
+            state.LastF0Usd = group.F0Usd;
+            state.LastPaceUsdPerSec = group.PaceUsdPerSec;
+            state.LastRefUtilityUsd = group.ReferenceUtilityUsd;
+            state.LastFloorUsd = group.FloorUsd;
+            state.LastFrontierAtEntryUsd = frontierAtEntry;
+            state.LastGapUsd = Math.Max(0.0, remainingUsd - frontierUsd);
+            state.LastGap0Usd = u <= frontierAtEntry ? 0.0 : gap0;
+            state.LastTauSeconds = _algo.Cfg.SweepCatchUpTauSeconds;
+            state.LastActivationSec = activationElapsed;
+
+            if (state.LastLoggedMode != mode)
+            {
+                state.LastLoggedMode = mode;
+                _algo.Log($"{_algo.Time} RiskScenarioHandler.SweepMode(): {option.Symbol.Value} {state.Direction} mode={mode} " +
+                          $"start={state.StartTime:HH:mm:ss} frontierId={group.Id} frontierStart={group.StartTime:HH:mm:ss} " +
+                          $"uUsd={u:0.00} rangeUsd={rangeUsd:0.00} depthUsd={depthUsd:0.00} remainingUsd={remainingUsd:0.00} ratio={ratio:0.000} " +
+                          $"frontierUsd={frontierUsd:0.00} entryFUsd={frontierAtEntry:0.00} gapUsd={state.LastGapUsd:0.00} gap0Usd={state.LastGap0Usd:0.00} " +
+                          $"catchUpUsdPerSec={catchUpRate:0.000} tauSec={state.LastTauSeconds:0.0} activationSec={activationElapsed:0.0} " +
+                          $"f0Usd={group.F0Usd:0.00} paceUsdPerSec={group.PaceUsdPerSec:0.000000} refUsd={group.ReferenceUtilityUsd:0.00} floorUsd={group.FloorUsd:0.00}");
+            }
+            return ratio;
+        }
+
+        /// <summary>
+        /// Create or fetch the shared USD sweep frontier for an underlying/direction and register
+        /// a newly anchored contract in it. Concurrency is guarded by the caller's lock(group) for
+        /// observation; this method only creates/sets the initial same-StartTime batch membership.
+        /// </summary>
+        private static string FrontierState(SweepFrontierState group) =>
+            $"id={group.Id} {group.Underlying.Value} direction={group.Direction} start={group.StartTime:HH:mm:ss} " +
+            $"F0Usd={group.F0Usd:0.0000} floorUsd={group.FloorUsd:0.0000} paceUsdPerSec={group.PaceUsdPerSec:0.000000} " +
+            $"refUsd={group.ReferenceUtilityUsd:0.0000} paceSet={group.PaceSet}";
+
+        private void LogFrontier(string evt, SweepFrontierState group, string extra = "")
+        {
+            _algo.Log($"{_algo.Time} RiskScenarioHandler.SweepFrontier{evt}(): {FrontierState(group)}" +
+                      (string.IsNullOrEmpty(extra) ? "" : $" {extra}"));
+        }
+
+        private SweepFrontierState GetOrRegisterFrontier(Symbol underlying, OrderDirection direction, SweepState state)
+        {
+            var key = (underlying, direction);
+            SweepFrontierState candidate = null;
+            SweepFrontierState group = _sweepFrontiers.GetOrAdd(key, _ => candidate = new SweepFrontierState
+            {
+                Id = Interlocked.Increment(ref _nextFrontierId),
+                Underlying = underlying,
+                Direction = direction,
+                StartTime = state.StartTime,
+                F0Usd = state.UtilityStart,
+                FloorUsd = _algo.Cfg.SweepMinUtilityUsd,
+                LastAccessTime = _algo.Time,
+            });
+            bool created = candidate != null && ReferenceEquals(group, candidate);
+            if (created)
+            {
+                LogFrontier("Create", group,
+                    $"by={state.Symbol.Value} uUsd={state.UtilityStart:0.00} duration={state.Duration} " +
+                    $"liveTicket={LiveTicket(state.Symbol) != null}");
+            }
+            bool f0Raised = false;
+            double oldF0 = 0;
+            lock (group)
+            {
+                group.LastAccessTime = _algo.Time;
+                // Members created on the same algorithm timestamp are part of the initial batch:
+                // F(0) is the highest anchor utility among them. This is not a late entrant.
+                if (state.StartTime == group.StartTime && state.UtilityStart > group.F0Usd)
+                {
+                    oldF0 = group.F0Usd;
+                    group.F0Usd = state.UtilityStart;
+                    f0Raised = true;
+                }
+            }
+            if (f0Raised)
+            {
+                LogFrontier("Update", group,
+                    $"oldF0Usd={oldF0:0.0000} newF0Usd={group.F0Usd:0.0000} by={state.Symbol.Value} {direction} start={state.StartTime:HH:mm:ss}");
+            }
+            return group;
+        }
+
+        /// <summary>
+        /// Drop the shared frontier once no live option ticket remains for its underlying/direction,
+        /// so the next batch starts with a fresh F(0) instead of inheriting an old depleted frontier.
+        /// </summary>
+        private void RemoveFrontierIfNoLiveSweeps(Symbol optionSymbol)
+        {
+            Symbol underlying = Underlying(optionSymbol);
+            foreach (OrderDirection direction in new[] { OrderDirection.Buy, OrderDirection.Sell })
+            {
+                bool anyLive = _sweeps.Any(kv =>
+                    kv.Key.Direction == direction
+                    && Underlying(kv.Key.Symbol) == underlying
+                    && LiveTicket(kv.Key.Symbol) != null);
+                if (!anyLive)
+                {
+                    if (_sweepFrontiers.TryRemove((underlying, direction), out SweepFrontierState removed))
+                    {
+                        LogFrontier("Remove", removed,
+                            $"reason=no-live-tickets trigger={optionSymbol.Value} liveOptionStates={_sweeps.Count(kv => kv.Key.Direction == direction && Underlying(kv.Key.Symbol) == underlying)}");
+                    }
+                }
+            }
         }
 
         /// <summary>
@@ -458,6 +813,7 @@ namespace QuantConnect.Algorithm.CSharp.Core.Pricing
                     return existing;
                 }
                 _sweeps.TryRemove(key, out _);
+                RemoveFrontierIfNoLiveSweeps(key.Symbol);
             }
 
             decimal startPrice = Favourable(direction, nearTouch, surfacePrice);
@@ -490,6 +846,8 @@ namespace QuantConnect.Algorithm.CSharp.Core.Pricing
 
             SweepState state = new()
             {
+                Symbol = option.Symbol,
+                Direction = direction,
                 StartTime = startTime,
                 Duration = ResolveSweepDuration(equity, direction),
                 IvStart = ivStart,
@@ -509,8 +867,30 @@ namespace QuantConnect.Algorithm.CSharp.Core.Pricing
             {
                 state.IsPricing = false;
             }
+            SweepFrontierState frontier = GetOrRegisterFrontier(Underlying(option.Symbol), direction, state);
+            state.FrontierId = frontier.Id;
+            string membership;
+            double frontierAgeSec;
+            bool frontierAtFloor;
+            string frontierInfo;
+            lock (frontier)
+            {
+                membership = startTime == frontier.StartTime ? "initial-batch" : "late-entrant";
+                frontierAgeSec = Math.Max(0.0, (startTime - frontier.StartTime).TotalSeconds);
+                double frontierAtEntry = Math.Max(frontier.FloorUsd, frontier.F0Usd - frontier.PaceUsdPerSec * frontierAgeSec);
+                frontierAtFloor = frontierAtEntry <= frontier.FloorUsd + 1e-9;
+                frontierInfo = $"frontierId={frontier.Id} frontierStart={frontier.StartTime:HH:mm:ss} frontierAgeSec={frontierAgeSec:0.0} " +
+                               $"frontierF0Usd={frontier.F0Usd:0.0000} frontierFloorUsd={frontier.FloorUsd:0.0000} " +
+                               $"frontierPaceUsdPerSec={frontier.PaceUsdPerSec:0.000000} frontierRefUsd={frontier.ReferenceUtilityUsd:0.0000} " +
+                               $"frontierPaceSet={frontier.PaceSet} frontierAtEntryUsd={frontierAtEntry:0.0000} frontierAtFloor={frontierAtFloor} membership={membership}";
+            }
 
-            _algo.Log($"{_algo.Time} RiskScenarioHandler.GetOrCreateSweep(): {option.Symbol.Value} {direction} startIv={ivStart:0.000} startPrice={startPrice:0.0000} surface={surfacePrice:0.0000} nearTouch={nearTouch:0.0000} utilityStart={state.UtilityStart:0.00} duration={state.Duration}.");
+            _algo.Log($"{_algo.Time} RiskScenarioHandler.GetOrCreateSweep(): {option.Symbol.Value} {direction} startIv={ivStart:0.000} startPrice={startPrice:0.0000} surface={surfacePrice:0.0000} nearTouch={nearTouch:0.0000} utilityStartUsd={state.UtilityStart:0.00} duration={state.Duration} {frontierInfo}.");
+            if (membership == "late-entrant" && frontierAtFloor && state.UtilityStart > frontier.FloorUsd)
+            {
+                _algo.Log($"{_algo.Time} RiskScenarioHandler.SweepFrontierStale(): {option.Symbol.Value} {direction} joins frontierId={frontier.Id} start={frontier.StartTime:HH:mm:ss} atFloor=true " +
+                          $"F0Usd={frontier.F0Usd:0.00} floorUsd={frontier.FloorUsd:0.00} uUsd={state.UtilityStart:0.00} tauSec={_algo.Cfg.SweepCatchUpTauSeconds:0.0} — draining a stale frontier will trigger catch-up.");
+            }
             return state;
         }
 
@@ -521,20 +901,15 @@ namespace QuantConnect.Algorithm.CSharp.Core.Pricing
             {
                 if (_sweeps.TryRemove(key, out SweepState removed))
                 {
-                    _algo.Log($"{_algo.Time} RiskScenarioHandler.ClearSweep(): {key.Symbol.Value} {key.Direction} sweep clock removed (started {removed.StartTime:HH:mm:ss}).");
+                    double ageSec = Math.Max(0.0, (_algo.Time - removed.StartTime).TotalSeconds);
+                    _algo.Log($"{_algo.Time} RiskScenarioHandler.ClearSweep(): {key.Symbol.Value} {key.Direction} sweep clock removed (started {removed.StartTime:HH:mm:ss}, ageSec={ageSec:0.0}, frontierId={removed.FrontierId}).");
                 }
             }
             foreach (var key in _vegaByBar.Keys.Where(k => k.Item1 == symbol).ToList())
             {
                 _vegaByBar.TryRemove(key, out _);
             }
-        }
-
-        private double ElapsedRatio(SweepState state)
-        {
-            if (state.Duration <= TimeSpan.Zero) return 0;
-            double ratio = (_algo.Time - state.StartTime).TotalSeconds / state.Duration.TotalSeconds;
-            return double.IsFinite(ratio) ? Math.Clamp(ratio, 0, 1) : 0;
+            RemoveFrontierIfNoLiveSweeps(symbol);
         }
 
         private static decimal Favourable(OrderDirection direction, decimal a, decimal b) =>
@@ -649,8 +1024,8 @@ namespace QuantConnect.Algorithm.CSharp.Core.Pricing
                 if (lag <= tolerance) continue;
 
                 _lastSweepRefresh[equity] = _algo.Time;
-                double ratio = _sweeps.TryGetValue((option.Symbol, direction), out SweepState state) ? ElapsedRatio(state) : 0;
-                _algo.Log($"{_algo.Time} RiskScenarioHandler.RepriceLaggingSweepOrders(): lagging. Symbol={option.Symbol.Value}, direction={direction}, ticketLimit={limitPrice}, sweepPrice={(decimal)sweepPrice:0.0000}, lag={lag:0.0000}, tolerance={tolerance}, elapsedRatio={ratio:0.000}, bid={option.BidPrice}, ask={option.AskPrice}");
+                double ratio = _sweeps.TryGetValue((option.Symbol, direction), out SweepState state) ? state.LastRatio : 0;
+                _algo.Log($"{_algo.Time} RiskScenarioHandler.RepriceLaggingSweepOrders(): lagging. Symbol={option.Symbol.Value}, direction={direction}, ticketLimit={limitPrice}, sweepPrice={(decimal)sweepPrice:0.0000}, lag={lag:0.0000}, tolerance={tolerance}, sweepRatio={ratio:0.000}, bid={option.BidPrice}, ask={option.AskPrice}");
                 _algo.UpdateLimitPrice(option);
             }
         }

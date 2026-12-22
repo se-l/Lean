@@ -584,9 +584,11 @@ namespace QuantConnect.Algorithm.CSharp.Earnings
                                 Log($"{Time} SetTargetHoldingsFromTargetPortfolios: {underlying} conflicting quantities for {option} across books ({currentQuantity} vs {quantity}); keeping {currentQuantity}.");
                                 continue;
                             }
+                            // Same side across books: quote the SMALLEST magnitude so the union
+                            // never exceeds any agreeing book's target (e.g. -1 and -2 -> -1).
                             next[option] = quantity < 0
-                                ? Math.Min(currentQuantity, quantity)
-                                : Math.Max(currentQuantity, quantity);
+                                ? Math.Max(currentQuantity, quantity)
+                                : Math.Min(currentQuantity, quantity);
                         }
                         else
                         {

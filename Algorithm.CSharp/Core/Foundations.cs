@@ -1008,6 +1008,13 @@ namespace QuantConnect.Algorithm.CSharp.Core
 
         public override void OnEndOfAlgorithm()
         {
+            // Simple final summary stats for comparing fill behavior across runs.
+            // Fill counts count fill events (partials included), split by security type.
+            SetSummaryStatistic("Total Fills (Equity)",
+                OrderEvents.Count(e => e.Symbol.SecurityType == SecurityType.Equity && orderStatusFilled.Contains(e.Status)));
+            SetSummaryStatistic("Total Fills (Option)",
+                OrderEvents.Count(e => e.Symbol.SecurityType == SecurityType.Option && orderStatusFilled.Contains(e.Status)));
+
             StopIvSolver();
             OnEndOfDay();
             PositionWriters.Keys.DoForEach(RiskRecorder.Record);
@@ -2714,12 +2721,18 @@ namespace QuantConnect.Algorithm.CSharp.Core
         {
             if (!IsOrderValid(symbol, quantity)) { return; }
 
+            decimal roundedLimitPrice = RoundTick(limitPrice, TickSize(symbol));
             OrderTicket orderTicket = orderType switch
             {
-                OrderType.Limit => LimitOrder(symbol, quantity, RoundTick(limitPrice, TickSize(symbol)), tag),
+                OrderType.Limit => LimitOrder(symbol, quantity, roundedLimitPrice, tag),
                 OrderType.Market => MarketOrder(symbol, quantity, tag: tag, asynchronous: LiveMode),
                 _ => throw new NotImplementedException($"OrderType {orderType} not implemented")
             };
+            if (orderType == OrderType.Limit && Securities[symbol] is Equity equity)
+            {
+                RememberHedgeSpreadFraction(orderTicket, equity,
+                    quantity > 0 ? OrderDirection.Buy : OrderDirection.Sell, roundedLimitPrice);
+            }
             LogOrderTicket(orderTicket);
             StoreOrderTicket(orderTicket);
         }
@@ -3083,17 +3096,13 @@ namespace QuantConnect.Algorithm.CSharp.Core
 
                 decimal quantity = Math.Round(EquityHedgeQuantity(equity.Symbol));
 
-                // Only touch the hedge ticket when the delta implies a material size change: a
-                // 1-share wobble from rounding two nearly equal deltas is a cancel/replace at the
-                // broker and buys no risk reduction. Strict > 1 share change is required.
-                if (Math.Abs(quantity - ticket.Quantity) <= 1)
-                {
-                    continue;
-                }
-
                 decimal ts = TickSize(ticket.Symbol);
                 decimal ticketPrice = ticket.Get(OrderField.LimitPrice);
 
+                // Price must be re-evaluated on every accepted quote change, independent of the
+                // target quantity: otherwise a resting hedge keeps its stale price when the quote
+                // moves away and ends up outside the spread. ApplyEquityHedgePriceFloor makes the
+                // update one-way (never more passive than the spread fraction already achieved).
                 idealLimitPrice = GetEquityHedgePrice(equity, ticket.OrderType, quantity, ticket);
                 idealLimitPrice = RoundTick(idealLimitPrice, ts);
                 if (idealLimitPrice != ticketPrice && idealLimitPrice > 0)
@@ -3102,7 +3111,10 @@ namespace QuantConnect.Algorithm.CSharp.Core
                     var response = ticket.UpdateLimitPrice(idealLimitPrice, tag);
                     Log($"{tag}, Response: {response}");
                 }
-                if (quantity != ticket.Quantity)
+                // Only touch the hedge size when the delta implies a material size change: a
+                // 1-share wobble from rounding two nearly equal deltas is a cancel/replace at the
+                // broker and buys no risk reduction. Strict > 1 share change is required.
+                if (Math.Abs(quantity - ticket.Quantity) > 1)
                 {
                     var tag = $"{Time}: {ticket.Symbol} Quantity not good {ticket.Quantity}: Changing to ideal quantity: {quantity}";
                     var response = ticket.UpdateQuantity(quantity, tag);

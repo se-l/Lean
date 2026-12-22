@@ -103,19 +103,19 @@ namespace QuantConnect.Algorithm.CSharp.Core
         /// FillRace pricing mode: score all passive levels with the GBT ensemble and pick the
         /// cheapest expected execution cost, or cross at the touch if none beats crossing.
         /// </summary>
-        private decimal EquityHedgeFillRaceLimit(Equity equity, OrderDirection direction, OrderTicket ticket)
+        private decimal EquityHedgeFillRaceLimit(Equity equity, OrderDirection direction, OrderTicket? ticket)
         {
             FillRaceHedgeModel model = GetFillRaceModel();
             Symbol symbol = equity.Symbol;
             if (model == null)
             {
                 LogFillRaceFallback(symbol, "model not loaded: " + _fillRaceModelError);
-                return EquityHedgeMicroPriceLimit(equity, direction, ticket);
+                return EquityHedgeMicroPriceLimit(equity, direction);
             }
             if (!_fillRaceStates.TryGetValue(symbol, out FillRaceFeatureState state) || !state.HasQuote)
             {
                 LogFillRaceFallback(symbol, "no feature state / quote");
-                return EquityHedgeMicroPriceLimit(equity, direction, ticket);
+                return EquityHedgeMicroPriceLimit(equity, direction);
             }
 
             double side = direction == OrderDirection.Buy ? 1.0 : -1.0;
@@ -126,7 +126,7 @@ namespace QuantConnect.Algorithm.CSharp.Core
             if (!d.Valid)
             {
                 LogFillRaceFallback(symbol, "decision invalid: " + d.Error);
-                return EquityHedgeMicroPriceLimit(equity, direction, ticket);
+                return EquityHedgeMicroPriceLimit(equity, direction);
             }
 
             decimal tick = equity.SymbolProperties.MinimumPriceVariation;
@@ -134,7 +134,7 @@ namespace QuantConnect.Algorithm.CSharp.Core
             if (price <= 0)
             {
                 LogFillRaceFallback(symbol, "non-positive price");
-                return EquityHedgeMicroPriceLimit(equity, direction, ticket);
+                return EquityHedgeMicroPriceLimit(equity, direction);
             }
 
             if ((!_fillRaceLastLog.TryGetValue(symbol, out DateTime lastLog) || Time - lastLog > TimeSpan.FromSeconds(1)))

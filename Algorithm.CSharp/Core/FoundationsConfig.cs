@@ -152,6 +152,23 @@ namespace QuantConnect.Algorithm.CSharp.Core
         /// </summary>
         public double ThetaFillIvTolerance { get; set; } = 0.5;
 
+        /// <summary>
+        /// Sweep utility frontier floor, USD per contract. The shared frontier F(t) starts at the
+        /// highest anchor utility in the batch and declines at the scheduled USD pace, but never
+        /// below this floor. Orders whose Mind marginal utility is below the floor never sweep; a
+        /// target-required order still rests at its anchor. Negative or zero disables sweeps for
+        /// negative-utility legs.
+        /// </summary>
+        public double SweepMinUtilityUsd { get; set; } = 0.0;
+
+        /// <summary>
+        /// Proportional catch-up time constant for the sweep USD frontier, in seconds. An order
+        /// whose remaining marginal utility is above F(t) — a late entrant or a contract that fell
+        /// behind — consumes extra utility at rate (remaining − F) / tau. Default 10 s: a USD 1
+        /// gap starts at USD 1 per 10 s = 1 cent/share per 10 s per contract.
+        /// </summary>
+        public double SweepCatchUpTauSeconds { get; set; } = 10.0;
+
         /// <summary>Band shape for equity delta hedging: "intercept" (intercept + |Gamma| factor, the
         /// historical rule) or "gamma" (width = expected delta drift over the rehedge horizon). Per
         /// underlying, "_" is the default; the gamma mode needs the three knobs below.

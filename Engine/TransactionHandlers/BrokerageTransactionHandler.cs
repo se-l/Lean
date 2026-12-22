@@ -255,9 +255,9 @@ namespace QuantConnect.Lean.Engine.TransactionHandlers
 
         /// <summary>
         /// Whether the transaction thread pool can grow on demand to process order requests concurrently.
-        /// When false a single worker thread is used.
+        /// When false a single worker thread is used. Defaults to the brokerage's setting (true).
         /// </summary>
-        protected virtual bool ConcurrencyEnabled => _brokerage.ConcurrencyEnabled;
+        protected virtual bool ConcurrencyEnabled => Config.GetBool("concurrency-enabled", _brokerage.ConcurrencyEnabled);
 
         /// <summary>
         /// Whether order requests are drained synchronously by the algorithm thread instead of by background

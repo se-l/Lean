@@ -364,5 +364,8 @@
   // Gross option-lot budget for the post-earnings theta-capture solver (not the earnings schedule).
   "ThetaTargetContracts": 10,
   // Theta profile: return every near-optimal portfolio with objective >= this fraction of the best.
-  "ThetaPortfolioObjectiveFrac": 0.99
+  "ThetaPortfolioObjectiveFrac": 0.99,
+  // Shared USD sweep frontier: floor (USD per contract) and proportional catch-up time constant (s).
+  "SweepMinUtilityUsd": 0.0,
+  "SweepCatchUpTauSeconds": 10.0
 }
