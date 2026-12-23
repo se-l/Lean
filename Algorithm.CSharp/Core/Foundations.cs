@@ -61,6 +61,11 @@ namespace QuantConnect.Algorithm.CSharp.Core
         // backtest cost measured on AMAT 2026-08-17 (23,838 UPDATE LIMIT lines / 566 slices).
         private readonly Dictionary<Symbol, DateTime> _lastPriceUpdateSlice = new();
 
+        // Best-effort mirror of desired option legs to broker-ibkr (target combo discovery).
+        // Null unless initialized in live mode and enabled; publishing is non-blocking and
+        // failure-tolerant so it can never affect the order path.
+        private TargetOptionLegPublisher _targetOptionLegPublisher;
+
         // PERF counters, reset at the end of every slice when Cfg.PerfProfile is on.
         public long PerfReprices, PerfSweeps, PerfUtilities, PerfSignals;
 
@@ -1023,8 +1028,9 @@ namespace QuantConnect.Algorithm.CSharp.Core
             IvSurfaceSsviRisk.Values.DoForEach(s => s.Dispose());
             PositionWriters.Values.DoForEach(w => w.Dispose());
             RiskProfiles.Values.DoForEach(s => s.Dispose());
-            OrderEventWriters.Values.DoForEach(s => s.Dispose());
+            OrderEventWriters.Values.DoForEach(w => w.Dispose());
             TradeWriter.Dispose();
+            _targetOptionLegPublisher?.Dispose();
         }
 
         public void OnMarketOpen()
@@ -2159,6 +2165,10 @@ namespace QuantConnect.Algorithm.CSharp.Core
                 var underlying = group.Key;
                 var symbolDirectionToOrder = group.Select(s => (s.Symbol, s.OrderDirection)).ToList();
 
+                // Best-effort observation channel for broker-ibkr combo discovery. Encapsulated
+                // separately so it can be removed or disabled without touching order handling.
+                PublishTargetOptionLegs(underlying, symbolDirectionToOrder);
+
                 List<OrderTicket> liveTickets = orderTickets.ToList().
                     Where(kvp => kvp.Key.SecurityType == SecurityType.Option && kvp.Key.Underlying == underlying).
                     SelectMany(kvp => kvp.Value).
@@ -2207,6 +2217,103 @@ namespace QuantConnect.Algorithm.CSharp.Core
         public string NewOcaGroupId()
         {
             return $"oco-{Time:yyMMddHHmmss}-{ocaGroupId++}";
+        }
+
+        /// <summary>
+        /// Creates the optional target-option-leg mirror. Live-only and gated by
+        /// <c>target-option-legs-enabled</c> (default true); failures are logged and ignored.
+        /// </summary>
+        protected void InitializeTargetOptionLegPublisher(
+            string host,
+            int port,
+            string user,
+            string password,
+            string virtualHost,
+            string exchange)
+        {
+            try
+            {
+                if (!LiveMode)
+                {
+                    return;
+                }
+                if (!Config.GetBool("target-option-legs-enabled", true))
+                {
+                    Log($"{Time} TargetOptionLegPublisher: disabled (target-option-legs-enabled=false).");
+                    return;
+                }
+                string container = Environment.GetEnvironmentVariable("CONTAINER_NAME");
+                string source = string.IsNullOrWhiteSpace(container)
+                    ? $"lean/{Environment.MachineName}"
+                    : $"lean/{container.Trim()}";
+                _targetOptionLegPublisher = new TargetOptionLegPublisher(
+                    host,
+                    port,
+                    user,
+                    password,
+                    virtualHost,
+                    exchange,
+                    source,
+                    message => Log($"{Time} TargetOptionLegPublisher: {message}"));
+                Log($"{Time} TargetOptionLegPublisher: initialized exchange={exchange} vhost={virtualHost} source={source}.");
+            }
+            catch (Exception error)
+            {
+                Log($"{Time} TargetOptionLegPublisher: initialization skipped — {error.Message}");
+                _targetOptionLegPublisher = null;
+            }
+        }
+
+        /// <summary>
+        /// Queues the currently desired option contracts for one underlying. Takes only
+        /// (contract symbol, Buy/Sell) and maps the side to +1/-1. Never blocks and never
+        /// throws into the signal/order path.
+        /// </summary>
+        private void PublishTargetOptionLegs(
+            Symbol underlying,
+            IEnumerable<(Symbol Symbol, OrderDirection Direction)> legs)
+        {
+            var publisher = _targetOptionLegPublisher;
+            if (publisher == null)
+            {
+                return;
+            }
+
+            try
+            {
+                string underlyingKey = underlying?.Value;
+                if (string.IsNullOrWhiteSpace(underlyingKey))
+                {
+                    return;
+                }
+
+                var payload = new List<(string Symbol, int Side)>();
+                if (legs != null)
+                {
+                    foreach (var (symbol, direction) in legs)
+                    {
+                        if (symbol == null || symbol.SecurityType != SecurityType.Option)
+                        {
+                            continue;
+                        }
+                        int side = direction == OrderDirection.Buy ? 1
+                            : direction == OrderDirection.Sell ? -1
+                            : 0;
+                        if (side == 0)
+                        {
+                            continue;
+                        }
+                        string brokerSymbol = "O:" + symbol.Value.Replace(" ", string.Empty).ToUpperInvariant();
+                        payload.Add((brokerSymbol, side));
+                    }
+                }
+                publisher.Publish(underlyingKey, payload);
+            }
+            catch (Exception error)
+            {
+                // Best-effort telemetry path: log and ignore, never disturb order flow.
+                Log($"{Time} PublishTargetOptionLegs({underlying?.Value}): skipped — {error.Message}");
+            }
         }
         public void RunSignals()
         {
@@ -2350,7 +2457,16 @@ namespace QuantConnect.Algorithm.CSharp.Core
                     $"#Stale={stale} age={ageMs:0}ms wall={wallMs:0}ms at={batch.CapturedUtc:HH:mm:ss.fff} compute={batch.ComputeMs:0}ms speedup={batch.Speedup:0.0}x" +
                     (batch.Errors > 0 ? $" #Errors={batch.Errors} ({batch.ErrorSample})" : ""));
 
-                if (keep.Count > 0) HandleDesiredOrders(keep);
+                if (keep.Count > 0)
+                {
+                    HandleDesiredOrders(keep);
+                }
+                else
+                {
+                    // No desired orders remain for this underlying: clear its target-leg snapshot
+                    // so the observer stops keeping combos alive for it.
+                    PublishTargetOptionLegs(underlying, Array.Empty<(Symbol, OrderDirection)>());
+                }
                 SignalsLastRun[underlying] = Time;
             }
             finally

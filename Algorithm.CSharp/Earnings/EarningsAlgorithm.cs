@@ -127,6 +127,16 @@ namespace QuantConnect.Algorithm.CSharp.Earnings
             rMQClient.ConnectAsync(CfgAlgo.MQHost, CfgAlgo.MQPort, CfgAlgo.MQUser, CfgAlgo.MQPass, CfgAlgo.MQVirtualHost);
             Log($"Connecting to RabbitMQ: {CfgAlgo.MQHost}:{CfgAlgo.MQPort} VHost: {CfgAlgo.MQVirtualHost} ...");
 
+            // Best-effort mirror of desired option legs to the Massive broker vhost, where
+            // broker-ibkr consumes ibkr.target.options. Separate from calc-engine RabbitMQClient.
+            InitializeTargetOptionLegPublisher(
+                CfgAlgo.MQHost,
+                CfgAlgo.MQPort,
+                CfgAlgo.MQUser,
+                CfgAlgo.MQPass,
+                Config.Get("MQVirtualHostMassiveBroker", "/"),
+                Config.Get("target-option-legs-exchange", "ibkr.target.options"));
+
             // Live config deltas: its own connection (the client above owns the catch-all reply
             // queue). Fails open — a broker hiccup must never block Initialize.
             ConfigUpdates = new ConfigUpdateChannel(
