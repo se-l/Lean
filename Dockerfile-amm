@@ -1,4 +1,4 @@
-FROM sebastianluen/lean:latest
+FROM vultr1.tail45a25e.ts.net/lean:latest
 
 MAINTAINER Sebastian Lueneburg <sebastian.lueneburg@gmail.com>
 

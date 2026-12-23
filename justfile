@@ -1,7 +1,7 @@
 set shell := ["bash", "-c"]
 set windows-shell := ["pwsh", "-c"]
 
-registry := "sebastianluen"
+registry := "vultr1.tail45a25e.ts.net"
 tag := "dev"
 
 # Build an image: just build lean
