@@ -77,6 +77,10 @@ namespace QuantConnect.Lean.Engine.TransactionHandlers
 
             base.ProcessSynchronousEvents();
 
+            // Backtest order latency: apply due submit/update/cancel broker interactions before
+            // scanning so an order that becomes live on this slice can fill on it.
+            ProcessDelayedBrokerageActions();
+
             _brokerage.Scan();
 
             // Run our delistings processing, only do this once a slice

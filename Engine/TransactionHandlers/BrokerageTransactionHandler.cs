@@ -44,6 +44,25 @@ namespace QuantConnect.Lean.Engine.TransactionHandlers
         private bool _brokerageIsBacktesting;
         private bool _loggedFeeAdjustmentWarning;
 
+        /// <summary>
+        /// Read from Launcher/config.json key "brokerage-order-latency-ms".
+        /// Submit, update and cancel requests reach the brokerage this long after the request.
+        /// </summary>
+        private int _brokerageOrderLatencyMs;
+
+        private sealed class DelayedBrokerageAction
+        {
+            public DateTime EffectiveUtc;
+            public string Description;
+            public Action Action;
+        }
+
+        private readonly object _delayedBrokerageLock = new object();
+        private readonly List<DelayedBrokerageAction> _delayedBrokerageActions = new();
+
+        private bool UseDelayedBrokerage =>
+            _brokerageIsBacktesting && !_algorithm.LiveMode && _brokerageOrderLatencyMs > 0;
+
         // Counter to keep track of total amount of processed orders
         private int _totalOrderCount;
 
@@ -250,7 +269,172 @@ namespace QuantConnect.Lean.Engine.TransactionHandlers
             };
 
             _algorithm = algorithm;
+            _brokerageOrderLatencyMs = Math.Max(0, Config.GetInt("brokerage-order-latency-ms", 0));
+            if (_brokerageOrderLatencyMs > 0)
+            {
+                Log.Debug($"BrokerageTransactionHandler.Initialize(): backtest order latency " +
+                          $"{_brokerageOrderLatencyMs} ms applied to submit/update/cancel.");
+            }
             InitializeTransactionThread();
+        }
+
+        /// <summary>
+        /// Queues a broker interaction to run after the configured backtest order latency.
+        /// </summary>
+        private void ScheduleDelayedBrokerageAction(string description, Action action)
+        {
+            DateTime effective = CurrentTimeUtc.AddMilliseconds(_brokerageOrderLatencyMs);
+            lock (_delayedBrokerageLock)
+            {
+                _delayedBrokerageActions.Add(new DelayedBrokerageAction
+                {
+                    EffectiveUtc = effective,
+                    Description = description,
+                    Action = action,
+                });
+                _delayedBrokerageActions.Sort((a, b) => a.EffectiveUtc.CompareTo(b.EffectiveUtc));
+            }
+            Log.Trace($"{CurrentTimeUtc:O} BrokerageTransactionHandler: queued {description} " +
+                      $"for {effective:O} (latency {_brokerageOrderLatencyMs} ms).");
+        }
+
+        /// <summary>
+        /// Applies all delayed broker interactions that are due at the current backtest time.
+        /// Called by <see cref="BacktestingTransactionHandler.ProcessSynchronousEvents"/> before
+        /// BacktestingBrokerage.Scan so an order that becomes live on this slice can fill on it.
+        /// </summary>
+        protected void ProcessDelayedBrokerageActions()
+        {
+            List<DelayedBrokerageAction> due = null;
+            DateTime now = CurrentTimeUtc;
+            lock (_delayedBrokerageLock)
+            {
+                int count = 0;
+                while (count < _delayedBrokerageActions.Count &&
+                       _delayedBrokerageActions[count].EffectiveUtc <= now)
+                {
+                    count++;
+                }
+                if (count > 0)
+                {
+                    due = _delayedBrokerageActions.GetRange(0, count);
+                    _delayedBrokerageActions.RemoveRange(0, count);
+                }
+            }
+            if (due == null) return;
+            foreach (var item in due)
+            {
+                try
+                {
+                    Log.Trace($"{now:O} BrokerageTransactionHandler: applying delayed {item.Description}.");
+                    item.Action();
+                }
+                catch (Exception err)
+                {
+                    Log.Error(err, $"BrokerageTransactionHandler: delayed action {item.Description} failed.");
+                }
+            }
+        }
+
+        private void PlaceDelayedOrders(List<Order> orders)
+        {
+            var live = new List<Order>();
+            foreach (var order in orders)
+            {
+                if (!_completeOrders.TryGetValue(order.Id, out var current) || current.Status.IsClosed())
+                {
+                    Log.Trace($"{CurrentTimeUtc:O} BrokerageTransactionHandler: delayed submit order " +
+                              $"{order.Id} is closed, skipping.");
+                    continue;
+                }
+                if (current.Status != OrderStatus.New)
+                {
+                    Log.Trace($"{CurrentTimeUtc:O} BrokerageTransactionHandler: delayed submit order " +
+                              $"{order.Id} status={current.Status}, skipping.");
+                    continue;
+                }
+                live.Add(current);
+            }
+            if (live.Count == 0) return;
+            bool placed;
+            try
+            {
+                placed = live.All(o => _brokerage.PlaceOrder(o));
+            }
+            catch (Exception err)
+            {
+                Log.Error(err);
+                placed = false;
+            }
+            if (!placed)
+            {
+                var message = $"Brokerage failed to place delayed orders: " +
+                              $"[{string.Join(",", live.Select(o => o.Id))}]";
+                InvalidateOrders(live, message);
+                _algorithm.Error(message);
+            }
+        }
+
+        private void UpdateDelayedOrder(int orderId, Order snapshot)
+        {
+            if (!_completeOrders.TryGetValue(orderId, out var current) || current.Status.IsClosed())
+            {
+                Log.Trace($"{CurrentTimeUtc:O} BrokerageTransactionHandler: delayed update order " +
+                          $"{orderId} is already closed, skipping.");
+                return;
+            }
+            bool updated;
+            try
+            {
+                updated = _brokerage.UpdateOrder(snapshot);
+            }
+            catch (Exception err)
+            {
+                Log.Error(err);
+                updated = false;
+            }
+            if (!updated)
+            {
+                var message = "Brokerage failed to update order with id " + orderId;
+                _algorithm.Error(message);
+                HandleOrderEvent(new OrderEvent(current, CurrentTimeUtc, OrderFee.Zero,
+                    "Brokerage failed to update order"));
+            }
+        }
+
+        private void CancelDelayedOrder(int orderId, string tag)
+        {
+            if (!_completeOrders.TryGetValue(orderId, out var current))
+            {
+                return;
+            }
+            if (current.Status != OrderStatus.CancelPending)
+            {
+                Log.Trace($"{CurrentTimeUtc:O} BrokerageTransactionHandler: delayed cancel order " +
+                          $"{orderId} status={current.Status}, already resolved, skipping.");
+                return;
+            }
+            bool canceled;
+            try
+            {
+                canceled = _brokerage.CancelOrder(current);
+            }
+            catch (Exception err)
+            {
+                Log.Error(err);
+                canceled = false;
+            }
+            if (!canceled)
+            {
+                var message = "Brokerage failed to cancel order with id " + orderId;
+                _algorithm.Error(message);
+                _cancelPendingOrders.RemoveAndFallback(current);
+                return;
+            }
+            if (tag != null)
+            {
+                current.Tag = tag;
+            }
         }
 
         /// <summary>
@@ -1008,15 +1192,18 @@ namespace QuantConnect.Lean.Engine.TransactionHandlers
             try
             {
                 Log.Trace("BrokerageTransactionHandler.HandleSubmitOrderRequest(): Submitting orders. LeanID=" + string.Join(",", orders.Select(o => o.Id)));
-                if (_algorithm.LiveMode)
+                if (UseDelayedBrokerage)
                 {
-                    orderPlaced = orders.All(o => _brokerage.PlaceOrder(o));
+                    // Backtest order latency: the order stays New/not fillable until the delayed
+                    // brokerage Placement; the submit request itself succeeds now.
+                    var ordersToPlace = orders.ToList();
+                    string ids = string.Join(",", ordersToPlace.Select(o => o.Id));
+                    ScheduleDelayedBrokerageAction($"submit [{ids}]", () => PlaceDelayedOrders(ordersToPlace));
+                    orderPlaced = true;
                 }
                 else
                 {
-                    // Assume a latency here for every request, submit/cancel/update
-                    _algorithm.Schedule.On(_algorithm.Schedule.DateRules.Today, _algorithm.Schedule.TimeRules.At(_algorithm.Time.TimeOfDay + TimeSpan.FromSeconds(2)), () => orders.DoForEach(o => _brokerage.PlaceOrder(o)));
-                    orderPlaced = true;                    
+                    orderPlaced = orders.All(o => _brokerage.PlaceOrder(o));
                 }
             }
             catch (Exception err)
@@ -1099,6 +1286,16 @@ namespace QuantConnect.Lean.Engine.TransactionHandlers
             {
                 orderUpdated = true;
             }
+            else if (UseDelayedBrokerage)
+            {
+                // Snapshot the updated order now; the broker/book keeps the previous limit/quantity
+                // until the delayed UpdateOrder lands. Fills in between use the stale order.
+                var snapshot = order.Clone();
+                int orderId = order.Id;
+                ScheduleDelayedBrokerageAction($"update [{orderId}]",
+                    () => UpdateDelayedOrder(orderId, snapshot));
+                orderUpdated = true;
+            }
             else
             {
                 try
@@ -1156,14 +1353,27 @@ namespace QuantConnect.Lean.Engine.TransactionHandlers
             ticket.SetOrder(order);
 
             bool orderCanceled;
-            try
+            if (UseDelayedBrokerage)
             {
-                orderCanceled = _brokerage.CancelOrder(order);
+                // Cancel is in flight for the latency window: the order stays in the broker book
+                // (CancelPending) and can still fill until the delayed CancelOrder lands.
+                int orderId = order.Id;
+                string cancelTag = request.Tag;
+                ScheduleDelayedBrokerageAction($"cancel [{orderId}]",
+                    () => CancelDelayedOrder(orderId, cancelTag));
+                orderCanceled = true;
             }
-            catch (Exception err)
+            else
             {
-                Log.Error(err);
-                orderCanceled = false;
+                try
+                {
+                    orderCanceled = _brokerage.CancelOrder(order);
+                }
+                catch (Exception err)
+                {
+                    Log.Error(err);
+                    orderCanceled = false;
+                }
             }
 
             if (!orderCanceled)
@@ -1175,9 +1385,9 @@ namespace QuantConnect.Lean.Engine.TransactionHandlers
                 return OrderResponse.Error(request, OrderResponseErrorCode.BrokerageFailedToCancelOrder, message);
             }
 
-            if (request.Tag != null)
+            if (request.Tag != null && !UseDelayedBrokerage)
             {
-                // update the tag, useful for 'why' we canceled the order
+                // update the tag, useful for 'why' we canceled the order (delayed path sets it on arrival)
                 order.Tag = request.Tag;
             }
 

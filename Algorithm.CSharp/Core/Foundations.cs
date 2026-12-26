@@ -2345,6 +2345,14 @@ namespace QuantConnect.Algorithm.CSharp.Core
                 return;
             }
 
+            if (IsInNoThetaQuotingPeriod(underlying))
+            {
+                LogOncePerDay($"NoThetaQuoting:RunSignals:{underlying.Value}",
+                    $"{Time} RunSignals: {underlying} skipped — NoThetaQuotingPeriods blackout " +
+                    "(theta option quoting offline).");
+                return;
+            }
+
             bool skipRunSignals = Cfg.SkipRunSignals.TryGetValue(underlying.Value, out skipRunSignals) ? skipRunSignals : Cfg.SkipRunSignals[CfgDefault];
             if (skipRunSignals)
             {
@@ -2642,6 +2650,16 @@ namespace QuantConnect.Algorithm.CSharp.Core
                 )
             {
                 QuickLog(new Dictionary<string, string> { { "topic", "EXECUTION.IsOrderValid" }, { "msg", $"Not time to trade yet." } });
+                return false;
+            }
+
+            // NoThetaQuotingPeriods: theta profile option quoting/rebalancing is offline, equity
+            // hedges remain allowed (they are not options).
+            if (symbol.SecurityType == SecurityType.Option && IsInNoThetaQuotingPeriod(Underlying(symbol)))
+            {
+                LogOncePerDay($"NoThetaQuoting:IsOrderValid:{Underlying(symbol).Value}",
+                    $"{Time} IsOrderValid: {symbol} blocked — NoThetaQuotingPeriods blackout " +
+                    "(theta option quoting offline).");
                 return false;
             }
 
@@ -3011,6 +3029,13 @@ namespace QuantConnect.Algorithm.CSharp.Core
                 return;
             }
             Symbol symbol = option.Symbol;
+            if (IsInNoThetaQuotingPeriod(option.Underlying.Symbol))
+            {
+                LogOncePerDay($"NoThetaQuoting:UpdateLimitOrder:{option.Underlying.Symbol.Value}",
+                    $"{Time}: UpdateLimitOrder(option): {symbol} skipped — NoThetaQuotingPeriods blackout " +
+                    "(theta option quoting offline).");
+                return;
+            }
             foreach (OrderTicket ticket in orderTickets[symbol].ToList())
             {
                 if (orderSubmittedPartialFilledUpdated.Contains(ticket.Status) && ticket.OrderType == OrderType.Limit &&
@@ -3676,6 +3701,92 @@ namespace QuantConnect.Algorithm.CSharp.Core
         /// </summary>
         public bool UseThetaProfile(Symbol underlying) =>
             Cfg.ThetaProfileEnabled && IsPostEarningsReleaseWindow(underlying);
+
+        private readonly Dictionary<string, List<(TimeSpan Start, TimeSpan End)>> _noThetaQuotingCache = new();
+
+        /// <summary>
+        /// True when the underlying is in the theta profile and the current ET time-of-day is inside
+        /// one of its <c>NoThetaQuotingPeriods</c> blackout windows ([start, end)).
+        /// </summary>
+        public bool IsInNoThetaQuotingPeriod(Symbol underlying)
+        {
+            if (!UseThetaProfile(underlying)) return false;
+            List<(TimeSpan Start, TimeSpan End)> periods = NoThetaQuotingPeriods(underlying);
+            if (periods.Count == 0) return false;
+            TimeSpan tod = Time.TimeOfDay;
+            foreach ((TimeSpan start, TimeSpan end) in periods)
+            {
+                bool inside = end > start ? (tod >= start && tod < end) : (tod >= start || tod < end);
+                if (inside) return true;
+            }
+            return false;
+        }
+
+        private List<(TimeSpan Start, TimeSpan End)> NoThetaQuotingPeriods(Symbol underlying)
+        {
+            string ticker = underlying.SecurityType == SecurityType.Option
+                ? underlying.ID.Underlying.Symbol
+                : underlying.Value;
+            if (_noThetaQuotingCache.TryGetValue(ticker, out var cached))
+            {
+                return cached;
+            }
+
+            var periods = new List<(TimeSpan, TimeSpan)>();
+            if (Cfg.NoThetaQuotingPeriods != null)
+            {
+                if (!Cfg.NoThetaQuotingPeriods.TryGetValue(ticker, out List<List<string>> raw) &&
+                    !Cfg.NoThetaQuotingPeriods.TryGetValue(CfgDefault, out raw))
+                {
+                    raw = null;
+                }
+                if (raw != null)
+                {
+                    foreach (List<string> pair in raw)
+                    {
+                        if (pair == null || pair.Count < 2 ||
+                            !TryParseClock(pair[0], out TimeSpan start) ||
+                            !TryParseClock(pair[1], out TimeSpan end))
+                        {
+                            Log($"{Time} NoThetaQuotingPeriods: {ticker} ignoring malformed period " +
+                                $"[{string.Join(", ", pair ?? new List<string>())}].");
+                            continue;
+                        }
+                        periods.Add((start, end));
+                    }
+                }
+            }
+            _noThetaQuotingCache[ticker] = periods;
+            return periods;
+        }
+
+        private static bool TryParseClock(string text, out TimeSpan value)
+        {
+            value = default;
+            if (string.IsNullOrWhiteSpace(text)) return false;
+            if (TimeSpan.TryParse(text.Trim(), System.Globalization.CultureInfo.InvariantCulture, out value))
+            {
+                return true;
+            }
+            string[] parts = text.Trim().Split(':');
+            if (parts.Length >= 2 && parts.Length <= 3 &&
+                int.TryParse(parts[0], System.Globalization.NumberStyles.Integer,
+                    System.Globalization.CultureInfo.InvariantCulture, out int hour) &&
+                int.TryParse(parts[1], System.Globalization.NumberStyles.Integer,
+                    System.Globalization.CultureInfo.InvariantCulture, out int minute))
+            {
+                int second = 0;
+                if (parts.Length == 3 &&
+                    !int.TryParse(parts[2], System.Globalization.NumberStyles.Integer,
+                        System.Globalization.CultureInfo.InvariantCulture, out second))
+                {
+                    return false;
+                }
+                value = new TimeSpan(hour, minute, second);
+                return true;
+            }
+            return false;
+        }
 
         private bool ThetaProfileForced(Symbol underlying)
         {

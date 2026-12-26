@@ -66,7 +66,6 @@
   ///
 
   "EquityShortingRate": 0.1,
-  "DiscountRateMarket": 0.0435, // https://www.bloomberg.com/markets/rates-bonds/government-bonds/us.  Needs to become a TS.
   
   "MinUtility": {
     "_": 0
@@ -357,7 +356,11 @@
   // RequestTargetPortfolioOnMinAfterOpen and UnderlyingMovedX2RequestTargetPortfolio jumps only;
   // the EarningsRelease path keeps its per-fill request either way.
   "ThetaRequestPortfolioOnFill": false,
-  "RequestTargetPortfolioOnMinAfterOpen": {"_":  [10, 345]},
+  "RequestTargetPortfolioOnMinAfterOpen": {"_":  [35]},
+  // Theta-capture quoting blackout windows (ET, [start, end)): no theta option quoting or theta
+  // target-portfolio requests inside them. Per-underlying override, "_" default. Example: stay
+  // offline through the open and align with the 35-min SOD request (10:05).
+  "NoThetaQuotingPeriods": { "_": [["00:00", "10:05"]] },
   "UnderlyingMovedX2RequestTargetPortfolio": {"_":  0.03},
   "UnderlyingMovedX2CheckDeltaRiskExceedingBand": {"_":  0.002},
   "ThetaMarginBudget": {"_":  2000},

@@ -438,6 +438,13 @@ namespace QuantConnect.Algorithm.CSharp.Core
         public HashSet<string> ThetaProfileForce { get; set; } = new();
 
         public Dictionary<string, List<int>> RequestTargetPortfolioOnMinAfterOpen { get; set; }
+        /// <summary>
+        /// Theta-capture quoting blackout windows, ET time-of-day, applied to the theta profile only.
+        /// Shape matches RequestTargetPortfolioOnMinAfterOpen: per-underlying override with a "_" default;
+        /// values are lists of [start, end] clock strings, e.g. { "_": [["00:00", "10:05"]] }.
+        /// The window is [start, end): quoting and theta target requests resume at end.
+        /// </summary>
+        public Dictionary<string, List<List<string>>> NoThetaQuotingPeriods { get; set; } = new();
         public Dictionary<string, decimal> UnderlyingMovedX2RequestTargetPortfolio { get; set; }
         public Dictionary<string, decimal> UnderlyingMovedX2CheckDeltaRiskExceedingBand { get; set; }
     }

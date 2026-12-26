@@ -62,6 +62,18 @@ namespace QuantConnect.Brokerages.Backtesting
 
         private DateTime _nextOptionExpirySettlementTime = DateTime.MinValue;
         private readonly ConcurrentDictionary<int, Order> _pending;
+        private int _orderLatencyMs = -1;
+        private bool OrderBookLatencyEnabled
+        {
+            get
+            {
+                if (_orderLatencyMs < 0)
+                {
+                    _orderLatencyMs = Math.Max(0, QuantConnect.Configuration.Config.GetInt("brokerage-order-latency-ms", 0));
+                }
+                return _orderLatencyMs > 0;
+            }
+        }
         private readonly object _needsScanLock = new object();
         private readonly HashSet<Symbol> _pendingOptionAssignments = new HashSet<Symbol>();
         private readonly Dictionary<string, HashSet<int>> _ocaOrderGroups = new();
@@ -158,6 +170,7 @@ namespace QuantConnect.Brokerages.Backtesting
                         OrderFee.Zero)
                 { Status = OrderStatus.Submitted };
                 OnOrderEvent(submitted);
+                SyncPendingOrderStatus(order.Id, OrderStatus.Submitted);
 
                 if (!order.OcaGroup.IsNullOrEmpty())
                 {
@@ -209,6 +222,7 @@ namespace QuantConnect.Brokerages.Backtesting
                 Status = OrderStatus.UpdateSubmitted
             };
             OnOrderEvent(updated);
+            SyncPendingOrderStatus(order.Id, OrderStatus.UpdateSubmitted);
 
             return true;
         }
@@ -588,7 +602,25 @@ namespace QuantConnect.Brokerages.Backtesting
         /// <returns></returns>
         private void SetPendingOrder(Order order)
         {
-            _pending[order.Id] = order;
+            if (OrderBookLatencyEnabled)
+            {
+                // Backtest order latency: the broker book must not see later mutations of the
+                // transaction handler's live order (ticket LimitPrice changes immediately, the
+                // delayed UpdateOrder lands here). Keep a snapshot until the delayed update.
+                _pending[order.Id] = order.Clone();
+            }
+            else
+            {
+                _pending[order.Id] = order;
+            }
+        }
+
+        private void SyncPendingOrderStatus(int orderId, OrderStatus status)
+        {
+            if (_pending.TryGetValue(orderId, out var pending) && pending != null)
+            {
+                pending.Status = status;
+            }
         }
 
         /// <summary>

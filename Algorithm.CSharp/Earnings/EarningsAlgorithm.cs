@@ -1522,6 +1522,14 @@ namespace QuantConnect.Algorithm.CSharp.Earnings
         {
             try
             {
+                if (IsInNoThetaQuotingPeriod(underlying))
+                {
+                    LogOncePerDay($"NoThetaQuoting:RequestTargetPortfolios:{underlying.Value}",
+                        $"{Time} RequestTargetPortfolios: {underlying} blocked — NoThetaQuotingPeriods blackout " +
+                        "(theta option quoting offline).");
+                    return;
+                }
+
                 // Backtest request rule: ask Mind at most until a book exists, and only from the
                 // schedule. The fill path used to request one portfolio per option fill (OnOptionFill),
                 // and the 0.5%-move path per move; in a backtest the solver has nothing new to say
