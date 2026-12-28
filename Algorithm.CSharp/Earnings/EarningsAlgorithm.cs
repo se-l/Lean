@@ -395,6 +395,30 @@ namespace QuantConnect.Algorithm.CSharp.Earnings
             {
                 UpdateOrderFillData(orderEvent);
 
+                // Fill-latency analytics: option fills anchor the hedge-lag clock; equity fills
+                // (the hedge) are measured against the last option fill of the same underlying.
+                try
+                {
+                    Symbol uL = Underlying(orderEvent.Symbol);
+                    double spotL = uL != null && Securities.ContainsKey(uL) ? (double)Securities[uL].Price : 0.0;
+                    double qtyL = (double)orderEvent.FillQuantity;
+                    if (orderEvent.Symbol.SecurityType == SecurityType.Option)
+                    {
+                        Security secL = Securities[orderEvent.Symbol];
+                        Latency.OnOptionFill(orderEvent.Symbol, orderEvent.UtcTime,
+                            Math.Sign(qtyL), Math.Abs(qtyL), (double)orderEvent.FillPrice, spotL,
+                            (double)(secL.Symbol.SecurityType == SecurityType.Option ? 100 : 1));
+                    }
+                    else if (orderEvent.Symbol.SecurityType == SecurityType.Equity && uL != null)
+                    {
+                        Latency.OnHedgeFill(uL, orderEvent.UtcTime, qtyL, (double)orderEvent.FillPrice);
+                    }
+                }
+                catch (Exception latencyError)
+                {
+                    Log($"{Time} LatencyTracker: {latencyError.Message}");
+                }
+
                 // Urgent first. Cancel other tickets. Hedge delta.
                 CancelOcaGroup(orderEvent);
                 CancelOptionTicketsWithSameDeltaSign(orderEvent.Symbol);
@@ -917,6 +941,7 @@ namespace QuantConnect.Algorithm.CSharp.Earnings
                 }
             }
 
+            var utilityRecorded = new HashSet<Symbol>();
             foreach (TargetPortfolioPb pf in targetPfs.OrderBy(pf => pf.Objective).Reverse())
             {
                 Symbol pfSymbol = string.IsNullOrEmpty(pf.Underlying) || !Securities.ContainsKey(pf.Underlying)
@@ -929,6 +954,15 @@ namespace QuantConnect.Algorithm.CSharp.Earnings
                     continue;
                 }
                 underlying = pfSymbol;
+                // Utility decomposition of the best-objective book (the loop is objective-descending):
+                // the observation writer reports it on every observation of this underlying.
+                if (utilityRecorded.Add(underlying))
+                {
+                    PortfolioTotalUtility[underlying] = pf.TotalUtility;
+                    var terms = new ConcurrentDictionary<string, double>();
+                    foreach (var kvp in pf.PortfolioUtilities) terms[kvp.Key] = kvp.Value;
+                    PortfolioUtilityTerms[underlying] = terms;
+                }
                 if (TargetPortfolios.TryGetValue(underlying, out List<TargetPortfolioPb> list))
                 {
                     list.Add(pf);
@@ -1652,7 +1686,11 @@ namespace QuantConnect.Algorithm.CSharp.Earnings
                     GapWindowDays = Cfg.ThetaGapWindowDays,
                     // Theta profile: Mind returns every near-optimal portfolio whose objective is
                     // at least this fraction of the best book. 0 keeps the old single-book reply.
-                    PortfolioObjectiveFrac = UseThetaProfile(underlying) ? Cfg.ThetaPortfolioObjectiveFrac : 0.0
+                    PortfolioObjectiveFrac = UseThetaProfile(underlying) ? Cfg.ThetaPortfolioObjectiveFrac : 0.0,
+                    // Theta profile: the daily rebalance time (HH:MM ET). One time sets both t_sod
+                    // and t_eod (one rebalance per day, hold = one full session). Empty = server
+                    // default (THETA_T_SOD / THETA_T_EOD).
+                    ThetaRebalanceTime = UseThetaProfile(underlying) ? (Cfg.ThetaRebalanceTime ?? "") : ""
                 };
                 requestTargetPortfolios.Holdings.Add(PortfolioOptionHoldings(underlying));
                 

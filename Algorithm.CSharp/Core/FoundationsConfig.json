@@ -35,7 +35,7 @@
 
   // refactor to express in USD = Sppt * Delta * Multiplier * Quanitiy
   "MaxOptionOrderQuantity": {
-    "_": 3
+    "_": 10
   },
   "TargetMaxEquityPositionUSD": {
     "_": 4000
@@ -68,7 +68,7 @@
   "EquityShortingRate": 0.1,
   
   "MinUtility": {
-    "_": 0
+    "_": -1000000000
   },  
   "DiscountParams": {
     "_-Absolute-discount-params": {
@@ -319,7 +319,7 @@
   // Objective floor for a received target portfolio: kept only when Objective > this value
   // (strictly), on both the theta-capture and the earnings/vega response paths.
   // 0 keeps the historical behaviour: only strictly positive-objective books.
-  "MinTargetPortfolioObjective": 0,
+  "MinTargetPortfolioObjective": -1000000000,
   // Theta fill cap, FRACTION OF THE QUOTED SPREAD past the solver's presumed fill price:
   // 0 = hard at the solver IV, 0.5 = presumed fill (e.g. mid) may be relaxed to the touch.
   // Applied only when the fill side matches the target holding; the sweep itself is unchanged.
@@ -361,6 +361,20 @@
   // target-portfolio requests inside them. Per-underlying override, "_" default. Example: stay
   // offline through the open and align with the 35-min SOD request (10:05).
   "NoThetaQuotingPeriods": { "_": [["00:00", "10:05"]] },
+  // Deterministic OFI/price-jump burst alerter (C#, tick-driven price jump only, no volume).
+  // On |mid return| >= OfiBurstJumpBps over OfiBurstLookbackMs: cancel open option quotes and
+  // stay offline OfiBurstOfflineSeconds (rolling extension on new triggers). Unlike
+  // NoThetaQuotingPeriods this does NOT block TargetPortfolio requests.
+  "OfiBurstAlerterEnabled": true,
+  "OfiBurstOfflineSeconds": 30,
+  "OfiBurstLookbackMs": 500,
+  "OfiBurstJumpBps": { "_": 20 },
+  "OfiBurstBufferSeconds": 5,
+  "OfiBurstHeartbeatSeconds": 5,
+  "OfiBurstBlockedLogThrottleSeconds": 1,
+  "OfiBurstLogExtendThrottleSeconds": 1,
+  "OfiBurstCancelQuotesOnTrigger": true,
+  "OfiBurstCancelSweepSeconds": 0.5,
   "UnderlyingMovedX2RequestTargetPortfolio": {"_":  0.03},
   "UnderlyingMovedX2CheckDeltaRiskExceedingBand": {"_":  0.002},
   "ThetaMarginBudget": {"_":  2000},
@@ -369,6 +383,6 @@
   // Theta profile: return every near-optimal portfolio with objective >= this fraction of the best.
   "ThetaPortfolioObjectiveFrac": 0.99,
   // Shared USD sweep frontier: floor (USD per contract) and proportional catch-up time constant (s).
-  "SweepMinUtilityUsd": 0.0,
+  "SweepMinUtilityUsd": -1000000000.0,
   "SweepCatchUpTauSeconds": 10.0
 }

@@ -68,6 +68,7 @@ namespace QuantConnect.Algorithm.CSharp.Earnings
             "Utility",
             "UtilityPV",
             "UtilityMindMarginal",
+            "UtilityTheta",
         };
 
         protected double? _utilityTargetHoldings;

@@ -75,6 +75,13 @@ namespace QuantConnect.Algorithm.CSharp.Core
         /// single-best-book behaviour on old servers; 0.99 keeps the near-optimal pool.
         /// </summary>
         public double ThetaPortfolioObjectiveFrac { get; set; } = 0.99;
+        /// <summary>
+        /// Theta profile: the daily rebalance time, "HH:MM" on the ET clock, sent as
+        /// <c>RequestTargetPortfoliosPb.ThetaRebalanceTime</c>. One time sets both t_sod and t_eod
+        /// (one rebalance per day; the hold is one full session). Empty = the server's config
+        /// default (THETA_T_SOD / THETA_T_EOD).
+        /// </summary>
+        public string ThetaRebalanceTime { get; set; } = "";
         public Dictionary<string, int> MinDteClosePosition { get; set; }
         public Dictionary<string, DiscountParams> DiscountParams { get; set; }
         public decimal RiskLimitEODDelta100BpUSDTotalLong { get; set; }
@@ -445,6 +452,33 @@ namespace QuantConnect.Algorithm.CSharp.Core
         /// The window is [start, end): quoting and theta target requests resume at end.
         /// </summary>
         public Dictionary<string, List<List<string>>> NoThetaQuotingPeriods { get; set; } = new();
+
+        /// <summary>
+        /// Deterministic OFI/price-jump burst alerter (C#, tick-driven): after an equity mid jump
+        /// of at least OfiBurstJumpBps over OfiBurstLookbackMs, cancel open option quotes and
+        /// block new option quotes for OfiBurstOfflineSeconds (extended by new triggers). Unlike
+        /// NoThetaQuotingPeriods, it does NOT block TargetPortfolio requests.
+        /// </summary>
+        public bool OfiBurstAlerterEnabled { get; set; } = false;
+        /// <summary>Offline duration after a burst trigger; any new trigger extends it (rolling).</summary>
+        public double OfiBurstOfflineSeconds { get; set; } = 30.0;
+        /// <summary>Lookback window for the mid-price jump, milliseconds.</summary>
+        public int OfiBurstLookbackMs { get; set; } = 500;
+        /// <summary>Per-underlying jump threshold in bps (absolute mid return over lookback); "_" default.</summary>
+        public Dictionary<string, double> OfiBurstJumpBps { get; set; } = new() { { AlgoConfig.CfgDefault, 20.0 } };
+        /// <summary>Quote ring-buffer retention, seconds (must exceed lookback with margin).</summary>
+        public double OfiBurstBufferSeconds { get; set; } = 5.0;
+        /// <summary>Heartbeat log interval while offline, seconds.</summary>
+        public double OfiBurstHeartbeatSeconds { get; set; } = 5.0;
+        /// <summary>Minimum interval between blocked-gate log lines per (underlying, gate), seconds.</summary>
+        public double OfiBurstBlockedLogThrottleSeconds { get; set; } = 1.0;
+        /// <summary>Minimum interval between timer-extension log lines per underlying, seconds.</summary>
+        public double OfiBurstLogExtendThrottleSeconds { get; set; } = 1.0;
+        /// <summary>Cancel open option tickets when entering the offline state.</summary>
+        public bool OfiBurstCancelQuotesOnTrigger { get; set; } = true;
+        /// <summary>While offline, how often to sweep and cancel newly-live option tickets (seconds).</summary>
+        public double OfiBurstCancelSweepSeconds { get; set; } = 0.5;
+
         public Dictionary<string, decimal> UnderlyingMovedX2RequestTargetPortfolio { get; set; }
         public Dictionary<string, decimal> UnderlyingMovedX2CheckDeltaRiskExceedingBand { get; set; }
     }

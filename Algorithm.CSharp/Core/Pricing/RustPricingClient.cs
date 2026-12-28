@@ -84,6 +84,27 @@ namespace QuantConnect.Algorithm.CSharp.Core.Pricing
                 out float result);
 
             [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+            internal static extern int finorust_tau_between(
+                [In] byte[] json, UIntPtr jsonLen,
+                double t0EtSecs, double t1EtSecs, out double result);
+
+            [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+            internal static extern int finorust_price_w(
+                [In] byte[] json, UIntPtr jsonLen, double tsEtSecs, double tExpiryEtSecs, double w,
+                byte isCall, double s, double k,
+                [In] float[] ratesCurve, [In] float[] ratesTimes, int nRates,
+                [In] float[] divAmounts, [In] float[] divTimes, int nDivs,
+                int timeSteps, int spaceSteps, out float result);
+
+            [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
+            internal static extern int finorust_greeks_w(
+                [In] byte[] json, UIntPtr jsonLen, double tsEtSecs, double tExpiryEtSecs, double w,
+                byte isCall, double s, double k,
+                [In] float[] ratesCurve, [In] float[] ratesTimes, int nRates,
+                [In] float[] divAmounts, [In] float[] divTimes, int nDivs,
+                int timeSteps, int spaceSteps, [In, Out] float[] result5);
+
+            [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
             internal static extern IntPtr finorust_last_error();
 
             [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)]
@@ -111,6 +132,66 @@ namespace QuantConnect.Algorithm.CSharp.Core.Pricing
                 IntPtr ptr = Native.finorust_version();
                 return ptr == IntPtr.Zero ? "?" : Marshal.PtrToStringAnsi(ptr);
             }
+        }
+
+        /// <summary>
+        /// Variance-time tau between two ET wall-clock instants (epoch seconds, naive ET), in
+        /// variance-days — the Rust twin of Fino's `DiurnalClock.shape_integral`. `json` is the
+        /// diurnal profile file.
+        /// </summary>
+        public static double TauBetween(byte[] json, double t0EtSecs, double t1EtSecs)
+        {
+            int rc = Native.finorust_tau_between(json, (UIntPtr)json.Length, t0EtSecs, t1EtSecs, out double value);
+            Check(rc);
+            return value;
+        }
+
+        // ── Variance-time (w = σ²T, diurnal-clock grid) ────────────────────────
+
+        /// <summary>
+        /// Variance-time price: state is total implied variance <paramref name="w"/>; expiry and
+        /// the evaluation instant are ET wall-clock DateTimes. NaN when the ticker has no clock
+        /// profile. Twin of Fino's `VarianceTimePricing.get_v_price_w`.
+        /// </summary>
+        public double PriceW(bool isCall, double s, double k, double w, DateTime tsEt, DateTime expiryEt,
+            long calcTimeUtc, string ticker, string yieldCurve = "YC",
+            int timeSteps = 0, int spaceSteps = 0)
+        {
+            byte[] json = Core.Risk.VarianceClock.Profile(ticker);
+            if (json == null) return double.NaN;
+            var env = Env(ticker, calcTimeUtc);
+            var sw = Stopwatch.StartNew();
+            Check(Native.finorust_price_w(json, (UIntPtr)json.Length,
+                Core.Risk.VarianceClock.EtSeconds(tsEt), Core.Risk.VarianceClock.EtSeconds(expiryEt), w,
+                isCall ? (byte)1 : (byte)0, s, k,
+                env.Rates, env.Times, env.Times.Length, env.Amounts, env.DivTimes, env.Amounts.Length,
+                timeSteps, spaceSteps, out float result));
+            Record(PricingCommand.Price, sw.Elapsed.TotalMilliseconds);
+            return result;
+        }
+
+        /// <summary>
+        /// Variance-time greeks: (price, delta, gamma, vega_w = ∂V/∂w, theta_w = −v(t)·∂V/∂w).
+        /// NaN tuple when the ticker has no clock profile. Twin of Fino's
+        /// `VarianceTimePricing.get_v_greeks_w`.
+        /// </summary>
+        public (double price, double delta, double gamma, double vegaW, double thetaW) GreeksW(
+            bool isCall, double s, double k, double w, DateTime tsEt, DateTime expiryEt,
+            long calcTimeUtc, string ticker, string yieldCurve = "YC",
+            int timeSteps = 0, int spaceSteps = 0)
+        {
+            byte[] json = Core.Risk.VarianceClock.Profile(ticker);
+            if (json == null) return (double.NaN, double.NaN, double.NaN, double.NaN, double.NaN);
+            var env = Env(ticker, calcTimeUtc);
+            var out5 = new float[5];
+            var sw = Stopwatch.StartNew();
+            Check(Native.finorust_greeks_w(json, (UIntPtr)json.Length,
+                Core.Risk.VarianceClock.EtSeconds(tsEt), Core.Risk.VarianceClock.EtSeconds(expiryEt), w,
+                isCall ? (byte)1 : (byte)0, s, k,
+                env.Rates, env.Times, env.Times.Length, env.Amounts, env.DivTimes, env.Amounts.Length,
+                timeSteps, spaceSteps, out5));
+            Record(PricingCommand.Delta, sw.Elapsed.TotalMilliseconds);
+            return (out5[0], out5[1], out5[2], out5[3], out5[4]);
         }
 
         private static void Check(int rc)

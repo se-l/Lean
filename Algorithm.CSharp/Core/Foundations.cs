@@ -175,6 +175,7 @@ namespace QuantConnect.Algorithm.CSharp.Core
         public string FoundationsConfigFileName = "FoundationsConfig.json";
 
         public Dictionary<Symbol, RiskDiscount> AbsoluteDiscounts = new();
+        public OfiBurstAlerter OfiAlerter;
 
         public Dictionary<Symbol, RiskProfile> RiskProfiles = new();
         public Dictionary<Symbol, GammaScalper> GammaScalpers = new();
@@ -218,6 +219,13 @@ namespace QuantConnect.Algorithm.CSharp.Core
         protected IUtilityOrderFactory UtilityOrderFactory;
         public Dictionary<Symbol, double> LastDeltaAcrossDsOptionsOnly = new();
         public readonly ConcurrentDictionary<Holding, double> MarginalUtility = new();
+        // The solver's utility decomposition of the CURRENT target book, per underlying, from the
+        // TargetPortfolioPb response: total utility and the per-term map (vrp, turn, stick, ...).
+        public readonly ConcurrentDictionary<Symbol, double> PortfolioTotalUtility = new();
+        // Fill-latency analytics: the option-fill → hedge-fill lag and the adverse markout on
+        // option fills. Per-fill records only (no quote history) — safe in live trading.
+        public readonly Risk.LatencyTracker Latency = new();
+        public readonly ConcurrentDictionary<Symbol, ConcurrentDictionary<string, double>> PortfolioUtilityTerms = new();
         //public ConcurrentDictionary<Symbol, ConcurrentDictionary<OrderDirection, Sweep>> SweepState = new();
         public Dictionary<OrderDirection, ConcurrentDictionary<Symbol, SpreadBuffer>> SpreadBuffers = new() { { OrderDirection.Buy, new() }, { OrderDirection.Sell, new() } };
         public Dictionary<Equity, PositionWriter> PositionWriters = new();
@@ -284,6 +292,11 @@ namespace QuantConnect.Algorithm.CSharp.Core
         public void InitializeAlgo(IUtilityOrderFactory utilityOrderFactory)
         {
             UtilityOrderFactory = utilityOrderFactory;
+            OfiAlerter = new OfiBurstAlerter(this, Cfg);
+            Log($"{Time} InitializeAlgo: OfiBurstAlerter enabled={Cfg.OfiBurstAlerterEnabled} " +
+                $"offlineSeconds={Cfg.OfiBurstOfflineSeconds:0.#} lookbackMs={Cfg.OfiBurstLookbackMs} " +
+                $"jumpBps=[{string.Join(", ", (Cfg.OfiBurstJumpBps ?? new Dictionary<string, double>()).Select(kv => $"{kv.Key}:{kv.Value:0.##}"))}] " +
+                $"heartbeatSeconds={Cfg.OfiBurstHeartbeatSeconds:0.#} cancelOnTrigger={Cfg.OfiBurstCancelQuotesOnTrigger}.");
             // Backtests run the pass inline so fills stay deterministic; live runs it off-thread and
             // applies the result on a later slice. Cfg.SignalsAsync can force async in a backtest.
             AsyncSignals = LiveMode || Cfg.SignalsAsync;
@@ -721,6 +734,12 @@ namespace QuantConnect.Algorithm.CSharp.Core
                     }
                     _equityTickBbo[symbol] = (tick.BidPrice, tick.AskPrice);
                     hasQuote = true;
+
+                    if (OfiAlerter != null)
+                    {
+                        DateTime tickUtc = tick.EndTime.ConvertToUtc(equity.Exchange.TimeZone);
+                        OfiAlerter.OnTick(symbol, tick.BidPrice, tick.AskPrice, tickUtc);
+                    }
 
                     if (!_equityTickStats.TryGetValue(symbol, out EquityTickStats stats))
                     {
@@ -2352,6 +2371,11 @@ namespace QuantConnect.Algorithm.CSharp.Core
                     "(theta option quoting offline).");
                 return;
             }
+            if (IsOfiBurstOffline(underlying))
+            {
+                LogOfiBlocked(underlying, "RunSignals");
+                return;
+            }
 
             bool skipRunSignals = Cfg.SkipRunSignals.TryGetValue(underlying.Value, out skipRunSignals) ? skipRunSignals : Cfg.SkipRunSignals[CfgDefault];
             if (skipRunSignals)
@@ -2660,6 +2684,11 @@ namespace QuantConnect.Algorithm.CSharp.Core
                 LogOncePerDay($"NoThetaQuoting:IsOrderValid:{Underlying(symbol).Value}",
                     $"{Time} IsOrderValid: {symbol} blocked — NoThetaQuotingPeriods blackout " +
                     "(theta option quoting offline).");
+                return false;
+            }
+            if (symbol.SecurityType == SecurityType.Option && IsOfiBurstOffline(Underlying(symbol)))
+            {
+                LogOfiBlocked(Underlying(symbol), "IsOrderValid");
                 return false;
             }
 
@@ -3034,6 +3063,11 @@ namespace QuantConnect.Algorithm.CSharp.Core
                 LogOncePerDay($"NoThetaQuoting:UpdateLimitOrder:{option.Underlying.Symbol.Value}",
                     $"{Time}: UpdateLimitOrder(option): {symbol} skipped — NoThetaQuotingPeriods blackout " +
                     "(theta option quoting offline).");
+                return;
+            }
+            if (IsOfiBurstOffline(option.Underlying.Symbol))
+            {
+                LogOfiBlocked(option.Underlying.Symbol, "UpdateLimitOrderOption");
                 return;
             }
             foreach (OrderTicket ticket in orderTickets[symbol].ToList())
@@ -3720,6 +3754,47 @@ namespace QuantConnect.Algorithm.CSharp.Core
                 if (inside) return true;
             }
             return false;
+        }
+
+        /// <summary>True while the deterministic OFI burst alerter has option quoting offline.</summary>
+        public bool IsOfiBurstOffline(Symbol underlying)
+        {
+            return OfiAlerter != null && OfiAlerter.IsOffline(underlying, UtcTime);
+        }
+
+        private void LogOfiBlocked(Symbol underlying, string gate)
+        {
+            OfiAlerter?.LogBlocked(underlying, UtcTime, gate);
+        }
+
+        /// <summary>
+        /// Cancels working option order tickets for one underlying (OFI burst offline entry).
+        /// Equity hedge orders are untouched.
+        /// </summary>
+        public int CancelOptionTicketsForUnderlying(Symbol underlying, string reason)
+        {
+            if (IsWarmingUp) return 0;
+            List<OrderTicket> tickets;
+            lock (orderTickets)
+            {
+                tickets = orderTickets.SelectMany(t => t.Value).ToList();
+            }
+            int canceled = 0;
+            foreach (OrderTicket ticket in tickets)
+            {
+                if (ticket.Symbol.SecurityType != SecurityType.Option) continue;
+                if (Underlying(ticket.Symbol) != underlying) continue;
+                if (!orderSubmittedPartialFilledUpdated.Contains(ticket.Status)) continue;
+                if (ticket.CancelRequest != null && ticket.CancelRequest.Status != OrderRequestStatus.Error) continue;
+                string tag = QuickLog(new Dictionary<string, string>
+                {
+                    { "topic", "CANCEL" },
+                    { "action", $"OfiBurst. Canceling {ticket.Symbol} OCAGroup/Type: {ticket.OcaGroup}/{ticket.OcaType}. reason={reason}" },
+                });
+                Cancel(ticket, tag);
+                canceled++;
+            }
+            return canceled;
         }
 
         private List<(TimeSpan Start, TimeSpan End)> NoThetaQuotingPeriods(Symbol underlying)

@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
@@ -49,6 +50,38 @@ namespace QuantConnect.Algorithm.CSharp.Core.Risk
         private readonly Dictionary<string, uint> _ordinals = new();
         private readonly Dictionary<string, decimal> _lastPnl = new();
         private readonly Dictionary<string, AttrState> _prevAttribution = new();
+        // Repriced factor decomposition state (Lean counterpart of Fino.Observation._reprice_rectangle):
+        // the previous observation's (spot, iv, mid) per position life.
+        private readonly Dictionary<string, FactorState> _prevFactor = new();
+
+        private sealed class FactorState
+        {
+            public DateTime Life;
+            public double Spot;
+            public double Iv;
+            public double Mid;
+            public DateTime Ts;
+        }
+
+        private static double NormCdf(double x)
+        {
+            // Abramowitz & Stegun 7.1.26 (|err| < 7.5e-8).
+            double t = 1.0 / (1.0 + 0.2316419 * Math.Abs(x));
+            double d = 0.3989422804014327 * Math.Exp(-0.5 * x * x);
+            double p = d * t * (0.319381530 + t * (-0.356563782 + t * (1.781477937 + t * (-1.821255978 + t * 1.330274429))));
+            return x >= 0 ? 1.0 - p : p;
+        }
+
+        /// <summary>Black-Scholes price (carry = 0), per share. T in years, sigma in decimal.</summary>
+        private static double BsPrice(double S, double K, double T, double sigma, bool call)
+        {
+            if (!(S > 0) || !(K > 0)) return 0.0;
+            if (!(T > 0) || !(sigma > 0)) return Math.Max(call ? S - K : K - S, 0.0);
+            double v = sigma * Math.Sqrt(T);
+            double d1 = (Math.Log(S / K) + 0.5 * sigma * sigma * T) / v;
+            double d2 = d1 - v;
+            return call ? S * NormCdf(d1) - K * NormCdf(d2) : K * NormCdf(-d2) - S * NormCdf(-d1);
+        }
         private readonly HashSet<string> _seriesWritten = new();
         private readonly HttpClient _http;
         private readonly string _url;
@@ -140,7 +173,11 @@ namespace QuantConnect.Algorithm.CSharp.Core.Risk
             // Interval attribution first: its spread/fee components are the observation's costs.
             List<AttributionRow> attribution = BuildAttribution(seriesId, ordinal, positions);
             decimal costSpread = -attribution.Sum(a => a.PnLSpread);
-            decimal costFee = -attribution.Sum(a => a.PnLFee);
+            // Cost split: option commissions/fees vs the equity HEDGE's own fees (its spread cost is
+            // zero — the equity tape has no mid to measure against). The hedge row is the row named
+            // for the underlying; every option row is an OCC symbol.
+            decimal costFee = -attribution.Where(a => a.Symbol != underlying.Value).Sum(a => a.PnLFee);
+            decimal costHedge = -attribution.Where(a => a.Symbol == underlying.Value).Sum(a => a.PnLFee);
 
             decimal spot = _algo.Securities[underlying].Price;
             decimal cash = _algo.Portfolio.Cash;
@@ -181,7 +218,7 @@ namespace QuantConnect.Algorithm.CSharp.Core.Risk
             }
             Post(ObservationTable, BuildObservation(
                 seriesId, ordinal, timestamp, session, underlying, spot, cash, nlv, optionsValue,
-                pnl, pnlStep, margin, options, equityQty, costSpread, costFee,
+                pnl, pnlStep, margin, options, equityQty, costSpread, costFee, costHedge,
                 vegaProfile, riskId, surfaceTimestamp, caps, recomputedNlv, recomputedPnl, version));
         }
 
@@ -265,6 +302,7 @@ namespace QuantConnect.Algorithm.CSharp.Core.Risk
             string seriesId, uint ordinal, string timestamp, string session, Symbol underlying,
             decimal spot, decimal cash, decimal nlv, decimal optionsValue, decimal pnl, decimal pnlStep,
             decimal margin, List<Position> options, decimal equityQty, decimal costSpread, decimal costFee,
+            decimal costHedge,
             List<(DateTime Date, decimal Vega)> vegaProfile, string riskId, string surfaceTimestamp,
             uint caps, decimal recomputedNlv, decimal recomputedPnl, long version)
         {
@@ -293,7 +331,29 @@ namespace QuantConnect.Algorithm.CSharp.Core.Risk
             AppendNumber(sb, "equity_qty", equityQty); sb.Append(',');
             AppendNumber(sb, "cost_spread", costSpread); sb.Append(',');
             AppendNumber(sb, "cost_fee", costFee); sb.Append(',');
-            AppendNumber(sb, "cost_hedge", 0m); sb.Append(',');
+            AppendNumber(sb, "cost_hedge", costHedge); sb.Append(',');
+            // The solver's utility decomposition of the current target book (vrp / turn / stick /
+            // margin / gamma / vega / churn) — the Lean counterpart of `fino.theta_step.util*`.
+            double utility = 0.0;
+            string utilityJson = string.Empty;
+            if (_algo.PortfolioTotalUtility.TryGetValue(underlying, out double u0)) utility = u0;
+            if (_algo.PortfolioUtilityTerms.TryGetValue(underlying, out var terms) && terms != null && terms.Count > 0)
+            {
+                utilityJson = JsonConvert.SerializeObject(terms);
+            }
+            AppendNumber(sb, "utility", utility); sb.Append(',');
+            AppendString(sb, "utility_json", utilityJson); sb.Append(',');
+            // Fill-latency analytics: option-fill → hedge-fill lag (mean ms), the spot P&L of that
+            // lag (qty × Δspot), and the adverse markout on option fills since the last observation.
+            var lat = _algo.Latency.Snapshot(s =>
+            {
+                var sec = _algo.Securities[s];
+                decimal m = (sec.BidPrice + sec.AskPrice) / 2m;
+                return m > 0 ? (double)m : (double)sec.Price;
+            });
+            AppendNumber(sb, "latency_hedge_ms", lat.HedgeMs); sb.Append(',');
+            AppendNumber(sb, "latency_hedge_usd", lat.HedgeUsd); sb.Append(',');
+            AppendNumber(sb, "latency_snipe_usd", lat.SnipeUsd); sb.Append(',');
             AppendString(sb, "config_json", string.Empty); sb.Append(',');
             AppendString(sb, "risk_id", riskId); sb.Append(',');
             AppendString(sb, "risk_ts", timestamp); sb.Append(',');
@@ -361,6 +421,12 @@ namespace QuantConnect.Algorithm.CSharp.Core.Risk
                 AppendNumber(sb, "pnl_model", r.PnLModel); sb.Append(',');
                 AppendNumber(sb, "pnl_actual", r.PnLActual); sb.Append(',');
                 AppendNumber(sb, "pnl_residual", r.PnLResidual); sb.Append(',');
+                AppendNumber(sb, "pnl_time", r.PnLTime); sb.Append(',');
+                AppendNumber(sb, "pnl_clock", r.PnLClock); sb.Append(',');
+                AppendNumber(sb, "pnl_spot", r.PnLSpot); sb.Append(',');
+                AppendNumber(sb, "pnl_vol", r.PnLVol); sb.Append(',');
+                AppendNumber(sb, "pnl_basis", r.PnLBasis); sb.Append(',');
+                AppendNumber(sb, "pnl_explain", r.PnLExplain); sb.Append(',');
                 AppendNumber(sb, "version", version);
                 sb.Append('}');
             }
@@ -373,6 +439,16 @@ namespace QuantConnect.Algorithm.CSharp.Core.Risk
         /// position is replaced by a trade the baseline resets and the new interval is the full
         /// current cumulative (which starts at the trade).
         /// </summary>
+        /// <summary>OCC contract key ("O:CRWD261218P00240000") — the Fino `contract_key` format.</summary>
+        private static string OccSymbol(Symbol symbol)
+        {
+            if (symbol.SecurityType != SecurityType.Option) return symbol.Value;
+            var id = symbol.ID;
+            string right = id.OptionRight == OptionRight.Call ? "C" : "P";
+            long strike = (long)Math.Round(id.StrikePrice * 1000m, MidpointRounding.AwayFromZero);
+            return $"O:{id.Symbol}{id.Date:yyMMdd}{right}{strike:D8}";
+        }
+
         private List<AttributionRow> BuildAttribution(string seriesId, uint ordinal, List<Position> positions)
         {
             var rows = new List<AttributionRow>(positions.Count);
@@ -408,15 +484,72 @@ namespace QuantConnect.Algorithm.CSharp.Core.Risk
                 double total = sameLife ? currentTotal - previous.Total : currentTotal;
                 decimal actual = sameLife ? currentActual - previous.Actual : currentActual;
 
+                // ── repriced factor decomposition (option legs only) ──
+                // Six Black-Scholes reprices of the contract — P0 at (T0,S0,σ0), PA0 at (T1,S0,σ0),
+                // PA1 at (T1,S1,σ0), PB0 at (T1,S0,σ1), PB1 at (T1,S1,σ1) — give exact differences:
+                // time = PA0−P0, spot = ½[(PA1−PA0)+(PB1−PB0)], vol = ½[(PB0−PA0)+(PB1−PA1)],
+                // cross = (PA1−PA0)−(PB1−PB0) (stored in pnl_vanna, as Fino does),
+                // basis = (m1−m0)−(PB1−P0), explain = actual − Σ. `clock` is 0 until the diurnal
+                // clock is ported (Lean is calendar-only today).
+                double fTime = 0.0, fClock = 0.0, fSpot = 0.0, fVol = 0.0, fBasis = 0.0;
+                double fExplain = 0.0, fCross = 0.0;
+                bool hasFactor = false;
+                if (p.SecurityType == SecurityType.Option && p.Expiry.HasValue)
+                {
+                    string fkey = seriesId + "|" + p.Symbol.Value;
+                    double S1 = (double)p.Mid1Underlying;
+                    double iv1 = p.IVMid1;
+                    double m1 = (double)p.Mid1;
+                    DateTime life = p.Trade0.Ts0;
+                    DateTime ts1 = p.Ts1;
+                    if (_prevFactor.TryGetValue(fkey, out FactorState pf) && pf.Life == life && pf.Ts < ts1)
+                    {
+                        double S0 = pf.Spot, iv0 = pf.Iv, m0 = pf.Mid;
+                        double T0 = Math.Max((p.Expiry.Value - pf.Ts).TotalDays, 0.5) / 365.0;
+                        double T1 = Math.Max((p.Expiry.Value - ts1).TotalDays, 0.5) / 365.0;
+                        double K = (double)p.StrikePrice;
+                        bool call = p.Right == OptionRight.Call;
+                        double P0 = BsPrice(S0, K, T0, iv0, call);
+                        double PA0 = BsPrice(S0, K, T1, iv0, call);
+                        double PA1 = BsPrice(S1, K, T1, iv0, call);
+                        double PB0 = BsPrice(S0, K, T1, iv1, call);
+                        double PB1 = BsPrice(S1, K, T1, iv1, call);
+                        double q = (double)p.Quantity * p.Multiplier;
+                        // Variance clock: tau in variance-days → the variance-time decay Ptau is
+                        // priced at T0 − tau (Fino's `_reprice_rectangle`); pnl_time = Ptau − P0,
+                        // pnl_clock = PA0 − Ptau (calendar-vs-variance mismatch). Without a profile
+                        // the calendar bucket is kept and clock stays 0.
+                        double tauD = VarianceClock.TauBetweenOrNaN(p.Symbol.ID.Symbol, pf.Ts, ts1);
+                        if (double.IsNaN(tauD))
+                        {
+                            fTime = q * (PA0 - P0);
+                            fClock = 0.0;
+                        }
+                        else
+                        {
+                            double Ttau = Math.Max((p.Expiry.Value - pf.Ts).TotalDays - tauD, 0.5) / 365.0;
+                            double Ptau = BsPrice(S0, K, Ttau, iv0, call);
+                            fTime = q * (Ptau - P0);
+                            fClock = q * (PA0 - Ptau);
+                        }
+                        fSpot = q * 0.5 * ((PA1 - PA0) + (PB1 - PB0));
+                        fVol = q * 0.5 * ((PB0 - PA0) + (PB1 - PA1));
+                        fCross = q * ((PA1 - PA0) - (PB1 - PB0));
+                        fBasis = q * ((m1 - m0) - (PB1 - P0));
+                        fExplain = q * (m1 - m0) - (fTime + fClock + fSpot + fVol + fBasis + fCross);
+                        hasFactor = true;
+                    }
+                    _prevFactor[fkey] = new FactorState { Life = life, Spot = S1, Iv = iv1, Mid = m1, Ts = ts1 };
+                }
+
                 rows.Add(new AttributionRow
                 {
-                    Symbol = p.Symbol.Value,
+                    Symbol = OccSymbol(p.Symbol),
                     Quantity = p.Quantity,
                     PnLDelta = interval[0],
                     PnLTheta = interval[1],
                     PnLVega = interval[2],
                     PnLGamma = interval[3],
-                    PnLVanna = interval[4],
                     PnLVolga = interval[5],
                     PnLCharm = interval[6],
                     PnLThetaDecay = interval[7],
@@ -430,6 +563,13 @@ namespace QuantConnect.Algorithm.CSharp.Core.Risk
                     PnLModel = total,
                     PnLActual = actual,
                     PnLResidual = actual - (decimal)total,
+                    PnLTime = fTime,
+                    PnLClock = fClock,
+                    PnLSpot = fSpot,
+                    PnLVol = fVol,
+                    PnLBasis = fBasis,
+                    PnLExplain = fExplain,
+                    PnLVanna = hasFactor ? fCross : interval[4],
                 });
 
                 _prevAttribution[key] = new AttrState
@@ -582,5 +722,12 @@ namespace QuantConnect.Algorithm.CSharp.Core.Risk
         public double PnLModel;
         public decimal PnLActual;
         public decimal PnLResidual;
+        // Repriced factor decomposition (exact differences; not part of pnl_model).
+        public double PnLTime;
+        public double PnLClock;
+        public double PnLSpot;
+        public double PnLVol;
+        public double PnLBasis;
+        public double PnLExplain;
     }
 }

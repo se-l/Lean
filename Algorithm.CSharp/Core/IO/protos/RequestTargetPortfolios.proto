@@ -64,6 +64,10 @@ message RequestTargetPortfoliosPb {
   // Theta profile: return every near-optimal portfolio whose objective is at least this fraction
   // of the best portfolio objective (e.g. 0.99). 0 = old single-portfolio behaviour.
   double portfolio_objective_frac = 17;
+  // Theta profile: the daily rebalance time, "HH:MM" on the ET clock. One time sets BOTH t_sod
+  // and t_eod (one rebalance per day; the hold is one full session, h = 1). Empty = the config's
+  // t_sod/t_eod (THETA_T_SOD / THETA_T_EOD env or ThetaConfig defaults).
+  string theta_rebalance_time = 18;
 }
 
 message ResponseTargetPortfoliosPb {

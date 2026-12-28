@@ -160,7 +160,16 @@ namespace QuantConnect.Algorithm.CSharp.Core.Risk
         /// </summary>
         protected double GetUtilityTheta(int dDTE = -1)
         {
-            return OCW.Theta(IVPrice) * (double)(Quantity * Multiplier) * dDTE;
+            if (dDTE <= 0)
+            {
+                return 0.0;
+            }
+            // Variance time: tau (variance-days) over the same calendar span replaces the
+            // calendar-day count. A full weekday is one variance-day by construction; the
+            // weekend contributes only its diurnal share instead of the flat Friday x2 rule.
+            double tau = VarianceClock.TauBetweenOrNaN(Underlying.Value, Time, Time.AddDays(dDTE));
+            double horizon = double.IsNaN(tau) ? dDTE : tau;
+            return OCW.Theta(IVPrice) * (double)(Quantity * Multiplier) * horizon;
         }
 
         /// <summary>

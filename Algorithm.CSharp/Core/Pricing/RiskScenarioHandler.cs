@@ -260,11 +260,7 @@ namespace QuantConnect.Algorithm.CSharp.Core.Pricing
             _algo.PerfSweeps++;
             using var _pcs = PricingCallSite.Scope("Sweep");
             var sw = Stopwatch.StartNew();
-            var (juliaCallsBefore, juliaMsBefore) = RustPricingPool.Snapshot();
-
             var curve = ComputeSweepCurve(option, direction);
-
-            var (juliaCalls, juliaMs) = RustPricingPool.Delta(juliaCallsBefore, juliaMsBefore);
             string clock = "clock=none";
             string frontier = "";
             if (_sweeps.TryGetValue((option.Symbol, direction), out SweepState state))
@@ -284,7 +280,7 @@ namespace QuantConnect.Algorithm.CSharp.Core.Pricing
                       (curve.HasValue
                           ? $"targetIv={curve.Value.TargetIv:0.000}, entry={curve.Value.EntryPrice:0.0000}, target={curve.Value.TargetPrice:0.0000}, ratio={curve.Value.Ratio:0.000}, price={curve.Value.Price:0.0000}, {clock}{frontier}"
                           : $"no sweep (see the sweep source line for the reason), {clock}{frontier}"));
-            _algo.Log($"{_algo.Time} RiskScenarioHandler.SweepIvTiming: {option.Symbol.Value}, {direction}, total={sw.ElapsedMilliseconds}ms, juliaCalls={juliaCalls}, juliaMs={juliaMs:0}");
+            _algo.Log($"{_algo.Time} RiskScenarioHandler.SweepIvTiming: {option.Symbol.Value}, {direction}, total={sw.ElapsedMilliseconds}ms");
             return curve;
         }
 
