@@ -26,7 +26,10 @@ namespace QuantConnect.Algorithm.CSharp.Core.Risk
         }
 
         private readonly List<OptionFill> _optionFills = new();
-        private readonly Dictionary<Symbol, OptionFill> _lastOptionFill = new();
+        // Keyed by the underlying TICKER, not the option Symbol: OnHedgeFill is called with the
+        // underlying (equity) symbol while option fills arrive as option symbols, so a Symbol-keyed
+        // dictionary never matched and latency_hedge_usd/ms were structurally zero.
+        private readonly Dictionary<string, OptionFill> _lastOptionFill = new();
         private double _hedgeMsSum;
         private int _hedgeCount;
         private double _hedgeLagUsd;
@@ -41,18 +44,35 @@ namespace QuantConnect.Algorithm.CSharp.Core.Risk
                 Qty = qty, FillPrice = fillPrice, Mult = mult,
             };
             _optionFills.Add(rec);
-            _lastOptionFill[symbol] = rec;
+            _lastOptionFill[UnderlyingKey(symbol)] = rec;
         }
 
         /// <summary>Record an equity (hedge) fill against the most recent option fill of the underlying.</summary>
         public void OnHedgeFill(Symbol underlying, DateTime time, double qty, double spot)
         {
-            if (!_lastOptionFill.TryGetValue(underlying, out OptionFill anchor)) return;
+            if (!_lastOptionFill.TryGetValue(UnderlyingKey(underlying), out OptionFill anchor)) return;
             double ms = Math.Max(0.0, (time - anchor.Time).TotalMilliseconds);
             _hedgeMsSum += ms;
             _hedgeCount++;
             // Hedging at `spot` instead of the option fill's spot: qty × Δspot.
             _hedgeLagUsd += qty * (spot - anchor.Spot);
+        }
+
+        /// <summary>The underlying ticker shared by an option symbol and its equity hedge symbol.</summary>
+        private static string UnderlyingKey(Symbol symbol)
+        {
+            try
+            {
+                if (symbol.SecurityType == SecurityType.Option && symbol.Underlying != null)
+                {
+                    return symbol.Underlying.ID.Symbol;
+                }
+                return symbol.ID.Symbol;
+            }
+            catch
+            {
+                return symbol.Value;
+            }
         }
 
         /// <summary>

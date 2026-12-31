@@ -15,6 +15,7 @@
 */
 
 using System;
+using System.Runtime.InteropServices;
 using System.Threading;
 using QuantConnect.Configuration;
 using QuantConnect.Lean.Engine;
@@ -32,6 +33,8 @@ namespace QuantConnect.Lean.Launcher
         private static LeanEngineAlgorithmHandlers leanEngineAlgorithmHandlers;
         private static AlgorithmNodePacket job;
         private static AlgorithmManager algorithmManager;
+        // Kept in a static field: PosixSignalRegistration unregisters on finalization.
+        private static PosixSignalRegistration _sigtermRegistration;
 
         static Program()
         {
@@ -96,6 +99,10 @@ namespace QuantConnect.Lean.Launcher
             {
                 // Set our exit handler for the algorithm
                 Console.CancelKeyPress += new ConsoleCancelEventHandler(ExitKeyPress);
+                // `docker stop` delivers SIGTERM (not SIGINT, and .NET's CancelKeyPress only covers a
+                // terminal Ctrl+C). Route SIGTERM through the same safe-stop path so Engine.Run can
+                // unwind and copy its run log into the analytics directory before the process exits.
+                _sigtermRegistration = PosixSignalRegistration.Create(PosixSignal.SIGTERM, ExitSignal);
 
                 // Create the algorithm manager and start our engine
                 algorithmManager = new AlgorithmManager(Globals.LiveMode, job);
@@ -123,6 +130,15 @@ namespace QuantConnect.Lean.Launcher
             // Stop the algorithm
             algorithmManager.SetStatus(AlgorithmStatus.Stopped);
             Log.Trace("Program.ExitKeyPress(): Lean instance has been cancelled, shutting down safely now");
+        }
+
+        public static void ExitSignal(PosixSignalContext context)
+        {
+            // Cancel the default SIGTERM termination and let the engine stop gracefully, same as Ctrl+C.
+            context.Cancel = true;
+
+            algorithmManager?.SetStatus(AlgorithmStatus.Stopped);
+            Log.Trace("Program.ExitSignal(): SIGTERM received, shutting down safely now");
         }
 
         public static void Exit(int exitCode)

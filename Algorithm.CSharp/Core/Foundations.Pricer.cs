@@ -359,7 +359,11 @@ namespace QuantConnect.Algorithm.CSharp.Core
             // One NPV, not two: kfPriceMid and kfPriceWSpread were the SAME expression in both
             // branches, so every surface quote paid twice for an identical FD solve (117k calls in the
             // 5-hour AMAT run, ~430s of pricer time).
-            double kfPriceMid = ocw.NPV(modelIv, null);
+            // Pass the CURRENT underlying mid explicitly: NPV(iv, null) falls back to the wrap's
+            // sticky _overrideSpot (last SetIndependents caller, often a cached utility or an old
+            // position mark), which made the model price barely move when spot moved.
+            decimal modelSpot = MidPrice(qr.Option.Underlying.Symbol);
+            double kfPriceMid = ocw.NPV(modelIv, modelSpot);
             //kfPriceWSpread = qr.OrderDirection switch
             //{
             //    OrderDirection.Buy => (decimal)ocw.NPV(modelIV - ((double)ivMeanSpread) / 2, null),

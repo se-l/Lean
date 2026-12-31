@@ -64,10 +64,12 @@ message RequestTargetPortfoliosPb {
   // Theta profile: return every near-optimal portfolio whose objective is at least this fraction
   // of the best portfolio objective (e.g. 0.99). 0 = old single-portfolio behaviour.
   double portfolio_objective_frac = 17;
-  // Theta profile: the daily rebalance time, "HH:MM" on the ET clock. One time sets BOTH t_sod
-  // and t_eod (one rebalance per day; the hold is one full session, h = 1). Empty = the config's
-  // t_sod/t_eod (THETA_T_SOD / THETA_T_EOD env or ThetaConfig defaults).
-  string theta_rebalance_time = 18;
+  // Theta profile: the day's rebalance schedule, a list of "HH:MM" clock times (ET). Empty keeps
+  // the server config's `scheduled_rebalances` (THETA_SCHEDULED_REBALANCES or ThetaConfig default).
+  repeated string scheduled_rebalances = 18;
+  // Set by Lean on forced/startup requests (restart recovery, explicit command). The handler
+  // treats it as a bootstrap: re-solve and re-arm even if stale in-memory state exists.
+  bool force_bootstrap = 19;
 }
 
 message ResponseTargetPortfoliosPb {

@@ -14,6 +14,7 @@
 */
 
 using System;
+using System.Collections.Generic;
 
 namespace QuantConnect.Orders
 {
@@ -61,6 +62,11 @@ namespace QuantConnect.Orders
         public decimal? TrailingAmount { get; private set; }
 
         /// <summary>
+        /// Replacement Interactive Brokers order conditions, null to leave them unchanged
+        /// </summary>
+        public List<InteractiveBrokersPriceCondition> Conditions { get; private set; }
+
+        /// <summary>
         /// Initializes a new instance of the <see cref="UpdateOrderRequest"/> class
         /// </summary>
         /// <param name="time">The time the request was submitted</param>
@@ -74,6 +80,7 @@ namespace QuantConnect.Orders
             StopPrice = fields.StopPrice;
             TriggerPrice = fields.TriggerPrice;
             TrailingAmount = fields.TrailingAmount;
+            Conditions = fields.Conditions;
         }
 
         /// <summary>
@@ -95,7 +102,7 @@ namespace QuantConnect.Orders
         /// <returns>True if the update request is allowed for a closed order</returns>
         public bool IsAllowedForClosedOrder()
         {
-            return !Quantity.HasValue && !LimitPrice.HasValue && !StopPrice.HasValue && !TriggerPrice.HasValue & !TrailingAmount.HasValue;
+            return !Quantity.HasValue && !LimitPrice.HasValue && !StopPrice.HasValue && !TriggerPrice.HasValue & !TrailingAmount.HasValue && Conditions == null;
         }
     }
 }

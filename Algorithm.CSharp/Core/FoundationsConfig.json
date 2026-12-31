@@ -90,28 +90,28 @@
         "MarketRegime": "PreEarningsRelease",
         "Start": "09:00",
         "End": "15:30",
-        "Duration": "00:30",
+        "Duration": "00:15",
         "Direction": "Buy"
       },
       {
         "MarketRegime": "PreEarningsRelease",
         "Start": "09:00",
         "End": "15:30",
-        "Duration": "00:30",
+        "Duration": "00:15",
         "Direction": "Sell"
       },
       {
         "MarketRegime": "PreEarningsReleaseBeforeMarketClose",
         "Start": "15:30",
         "End": "16:00",
-        "Duration": "00:30",
+        "Duration": "00:15",
         "Direction": "Buy"
       },
       {
         "MarketRegime": "PreEarningsReleaseBeforeMarketClose",
         "Start": "15:30",
         "End": "16:00",
-        "Duration": "00:30",
+        "Duration": "00:15",
         "Direction": "Sell"
       },
       // After release. Short aggressively SOD.
@@ -120,7 +120,7 @@
         "MarketRegime": "PostEarningsRelease",
         "Start": "10:00",
         "End": "11:30",
-        "Duration": "01:30",
+        "Duration": "00:45",
         "Direction": "Sell"
       },
       {
@@ -128,7 +128,7 @@
         "MarketRegime": "PostEarningsRelease",
         "Start": "15:00",
         "End": "16:00",
-        "Duration": "00:30",
+        "Duration": "00:15",
         "Direction": "Sell"
       },
       {
@@ -136,7 +136,7 @@
         "MarketRegime": "PostEarningsRelease",
         "Start": "09:30",
         "End": "10:00",
-        "Duration": "00:15",
+        "Duration": "00:07:30",
         "Direction": "Buy"
       },
       {
@@ -144,7 +144,7 @@
         "MarketRegime": "PostEarningsRelease",
         "Start": "12:00",
         "End": "15:00",
-        "Duration": "01:30",
+        "Duration": "00:45",
         "Direction": "Buy"
       },
       {
@@ -152,7 +152,7 @@
         "MarketRegime": "PostEarningsRelease",
         "Start": "15:00",
         "End": "16:00",
-        "Duration": "00:30",
+        "Duration": "00:15",
         "Direction": "Buy"
       }
     ]
@@ -277,8 +277,8 @@
   "PerfProfileMinMs": 25,
   "IvBracketFromSurface": false,
   "IvBracketFraction": 0.5,
-  // "npv" exact (2 FD solves per sweep curve); "vega-shadow" = vega walk + exact confirmation on every
-  // suggested update, logged every 15 min (runs / suggested / TP / FP / precision); "vega" = no confirmation.
+  // "npv" exact (2 FD solves per sweep curve); "vega" = vega-linear walk, one frozen greek per curve,
+  // no confirmation.
   "SweepPriceMode": { "_": "npv" },
   // Order placement fork (see IOrderPlacementStrategy): "sweep" = production, "test" = fixed spread fraction.
   "OrderPlacement": { "_": "sweep" },
@@ -357,10 +357,13 @@
   // the EarningsRelease path keeps its per-fill request either way.
   "ThetaRequestPortfolioOnFill": false,
   "RequestTargetPortfolioOnMinAfterOpen": {"_":  [35]},
+  // Theta-capture daily rebalance clock times (ET HH:MM). Sent to Mind and scheduled locally;
+  // unioned with RequestTargetPortfolioOnMinAfterOpen times (deduplicated).
+  "ScheduledRebalances": ["10:05"],
   // Theta-capture quoting blackout windows (ET, [start, end)): no theta option quoting or theta
   // target-portfolio requests inside them. Per-underlying override, "_" default. Example: stay
   // offline through the open and align with the 35-min SOD request (10:05).
-  "NoThetaQuotingPeriods": { "_": [["00:00", "10:05"]] },
+  "NoThetaQuotingPeriods": { "_": [["00:00", "10:04"]] },
   // Deterministic OFI/price-jump burst alerter (C#, tick-driven price jump only, no volume).
   // On |mid return| >= OfiBurstJumpBps over OfiBurstLookbackMs: cancel open option quotes and
   // stay offline OfiBurstOfflineSeconds (rolling extension on new triggers). Unlike
@@ -371,6 +374,7 @@
   "OfiBurstJumpBps": { "_": 20 },
   "OfiBurstBufferSeconds": 5,
   "OfiBurstHeartbeatSeconds": 5,
+  "OfiBurstAliveLogSeconds": 300,
   "OfiBurstBlockedLogThrottleSeconds": 1,
   "OfiBurstLogExtendThrottleSeconds": 1,
   "OfiBurstCancelQuotesOnTrigger": true,
@@ -384,5 +388,18 @@
   "ThetaPortfolioObjectiveFrac": 0.99,
   // Shared USD sweep frontier: floor (USD per contract) and proportional catch-up time constant (s).
   "SweepMinUtilityUsd": -1000000000.0,
-  "SweepCatchUpTauSeconds": 10.0
+  "SweepCatchUpTauSeconds": 10.0,
+  // Sweep frontier profile: "linear" (constant USD pace: range/Duration) or "exp" (exponential front:
+  // speed starts near ln(1/rho) x the linear pace and relaxes with tau = Duration/ln(1/rho), so
+  // (1-rho) of the walk range is covered by the schedule Duration; a small linear tail keeps the
+  // frontier drifting so late legs still complete). Per underlying, "_" is the default.
+  "SweepProfile": { "_": "exp" },
+  // rho for the exp profile: 0.05 = 95% of the walk range is covered by the schedule Duration.
+  "SweepProfileRho": 0.05,
+  // Tail speed for the exp profile, as a fraction of the linear pace (the walk never freezes).
+  "SweepProfileTailRate": 0.1,
+  // On live startup, cancel pre-existing open broker orders for the configured underlyings.
+  // Leftover BAG/single-leg orders from a replaced container otherwise occupy contracts and
+  // cause IB error 201 or stale combo orders.
+  "CancelExistingOpenOrdersOnStartup": true
 }

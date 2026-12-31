@@ -158,6 +158,19 @@ namespace QuantConnect.Orders
         }
 
         /// <summary>
+        /// Gets the Interactive Brokers price conditions attached to this order, or null when the
+        /// order has none.
+        /// </summary>
+        public IReadOnlyList<InteractiveBrokersPriceCondition> Conditions
+        {
+            get
+            {
+                var properties = _order?.Properties ?? _submitRequest.OrderProperties;
+                return (properties as InteractiveBrokersOrderProperties)?.Conditions;
+            }
+        }
+
+        /// <summary>
         /// Gets the <see cref="SubmitOrderRequest"/> that initiated this order
         /// </summary>
         public SubmitOrderRequest SubmitRequest
@@ -397,6 +410,44 @@ namespace QuantConnect.Orders
             var fields = new UpdateOrderFields()
             {
                 LimitPrice = limitPrice,
+                Tag = tag
+            };
+            return Update(fields);
+        }
+
+        /// <summary>
+        /// Submits an <see cref="UpdateOrderRequest"/> updating the limit price and replacing the
+        /// Interactive Brokers order conditions in one modification.
+        /// </summary>
+        /// <param name="limitPrice">The new limit price for this order ticket</param>
+        /// <param name="tag">The new tag for this order ticket</param>
+        /// <param name="conditions">Replacement conditions, null to leave them unchanged</param>
+        /// <returns><see cref="OrderResponse"/> from updating the order</returns>
+        public OrderResponse UpdateLimitPrice(decimal limitPrice, string tag, IEnumerable<InteractiveBrokersPriceCondition> conditions)
+        {
+            var fields = new UpdateOrderFields()
+            {
+                LimitPrice = limitPrice,
+                Tag = tag,
+                Conditions = conditions?.ToList()
+            };
+            return Update(fields);
+        }
+
+        /// <summary>
+        /// Submits an <see cref="UpdateOrderRequest"/> replacing the Interactive Brokers order
+        /// conditions. IB only supports conditional cancellation on Limit orders, and its order
+        /// modification is documented for price/quantity/time-in-force changes: verify on a paper
+        /// account that IB accepts changed conditions before using this on working orders.
+        /// </summary>
+        /// <param name="conditions">Replacement conditions, null to clear them</param>
+        /// <param name="tag">The new tag for this order ticket</param>
+        /// <returns><see cref="OrderResponse"/> from updating the order</returns>
+        public OrderResponse UpdateConditions(IEnumerable<InteractiveBrokersPriceCondition> conditions, string tag = null)
+        {
+            var fields = new UpdateOrderFields()
+            {
+                Conditions = conditions?.ToList(),
                 Tag = tag
             };
             return Update(fields);

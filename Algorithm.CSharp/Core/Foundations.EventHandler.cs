@@ -26,11 +26,19 @@ namespace QuantConnect.Algorithm.CSharp.Core
             }
             else if (newBidAsk.Symbol.SecurityType == SecurityType.Equity)
             {
-                // Tick equity: hedge pricing only. Option repricing stays on the option quote bars
-                // (second); repricing the chain on every equity tick would be O(chain) per tick.
+                // Tick equity: hedge pricing plus the live option tickets of this underlying. The
+                // sweep is an IV walk priced at the CURRENT spot, so a spot move changes the limit
+                // even when the option's own bid/ask is unchanged. Waiting for an option quote event
+                // left the order frozen while spot walked out of the cancel band (12/17: order 21
+                // had no UpdateLimitOrder call for 2.5 min while spot moved 59 bps, then cancelled).
                 if (Securities[newBidAsk.Symbol].Resolution == Resolution.Tick)
                 {
                     UpdateLimitPrice(newBidAsk.Symbol);
+                    var liveOptions = orderTickets.Keys.ToList().Where(k =>
+                        k.SecurityType == SecurityType.Option &&
+                        k.Underlying == newBidAsk.Symbol &&
+                        orderTickets[k].Any(t => t != null && !orderFilledCanceledInvalid.Contains(t.Status))).ToList();
+                    liveOptions.DoForEach(UpdateLimitPrice);
                     return;
                 }
                 var scopedTickets = orderTickets.Keys.ToList().Where(k => k.SecurityType == SecurityType.Option && k.Underlying == newBidAsk.Symbol && orderTickets[k].Count > 0).ToHashSet();  // ToHashSet(): ToList, avoid concurrent modification error

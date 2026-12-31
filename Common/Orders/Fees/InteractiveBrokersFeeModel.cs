@@ -98,7 +98,9 @@ namespace QuantConnect.Orders.Fees
                     break;
 
                 case SecurityType.Option:
-                    var a = 1;
+                    // IBKR Pro Tiered, lowest monthly volume band (<= 10,000 contracts):
+                    // USD 0.65/contract. Low-premium discounts and the USD 1.00 per-order
+                    // minimum are not modelled.
                     var _feeRatePerContract = new CashAmount(0.65m, "USD");
                     feeResult = quantity * _feeRatePerContract.Amount;
                     feeCurrency = _feeRatePerContract.Currency;
@@ -142,7 +144,9 @@ namespace QuantConnect.Orders.Fees
                     switch (market)
                     {
                         case Market.USA:
-                            equityFee = new EquityFee(Currencies.USD, feePerShare: 0.005m, minimumFee: 1.05m, maximumFeeRate: 0.01m);
+                            // IBKR Pro Tiered, lowest monthly volume band (<= 300,000 shares):
+                            // USD 0.0035/share, minimum USD 0.35 per order, maximum 1% of trade value.
+                            equityFee = new EquityFee(Currencies.USD, feePerShare: 0.0035m, minimumFee: 0.35m, maximumFeeRate: 0.01m);
                             break;
                         case Market.India:
                             equityFee = new EquityFee(Currencies.INR, feePerShare: 0.01m, minimumFee: 6, maximumFeeRate: 20);

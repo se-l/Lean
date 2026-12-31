@@ -1,5 +1,6 @@
 using QuantConnect.Algorithm.CSharp.Core.Pricing;
 using QuantConnect.Algorithm.CSharp.Core.Risk;
+using QuantConnect.Orders;
 using System;
 using System.Collections.Generic;
 using static QuantConnect.Algorithm.CSharp.Core.Statics;
@@ -176,6 +177,28 @@ namespace QuantConnect.Algorithm.CSharp.Core
         /// </summary>
         public double SweepCatchUpTauSeconds { get; set; } = 10.0;
 
+        /// <summary>
+        /// Sweep frontier profile: "linear" (constant USD pace — range / Duration — the historical
+        /// walk) or "exp" (exponential front: speed starts near ln(1/rho) x the linear pace and
+        /// relaxes with tau = Duration / ln(1/rho), covering (1-rho) of the walk range by the
+        /// schedule Duration, over a small linear tail so the frontier never freezes). Per
+        /// underlying, "_" is the default.
+        /// </summary>
+        public Dictionary<string, string> SweepProfile { get; set; }
+
+        /// <summary>
+        /// Fraction rho for SweepProfile="exp": tau = Duration / ln(1/rho). 0.05 walks 95% of the
+        /// reference range by the scheduled Duration. Clamped to [0.001, 0.5]; ignored by linear.
+        /// </summary>
+        public double SweepProfileRho { get; set; } = 0.05;
+
+        /// <summary>
+        /// Tail speed for SweepProfile="exp", as a fraction of the linear pace. The frontier keeps
+        /// drifting at this pace after the exponential front relaxes, so late batch legs still
+        /// complete. Clamped to [0.005, 1.0].
+        /// </summary>
+        public double SweepProfileTailRate { get; set; } = 0.1;
+
         /// <summary>Band shape for equity delta hedging: "intercept" (intercept + |Gamma| factor, the
         /// historical rule) or "gamma" (width = expected delta drift over the rehedge horizon). Per
         /// underlying, "_" is the default; the gamma mode needs the three knobs below.
@@ -229,9 +252,8 @@ namespace QuantConnect.Algorithm.CSharp.Core
         public string PricerGreekMask { get; set; } = "delta,gamma,theta,vega";
 
         /// <summary>
-        /// Sweep pricing: "npv" (exact, two FD solves per curve), "vega-shadow" (vega walk, exact NPV run
-        /// only when the approximation would ask for a limit update — TP/FP logged every 15 min) or
-        /// "vega" (no confirmation). Per underlying, "_" is the default.
+        /// Sweep pricing: "npv" (exact, two FD solves per curve) or "vega" (vega-linear walk, one
+        /// frozen greek per curve, no confirmation). Per underlying, "_" is the default.
         /// </summary>
         public Dictionary<string, string> SweepPriceMode { get; set; }
 
@@ -445,6 +467,15 @@ namespace QuantConnect.Algorithm.CSharp.Core
         public HashSet<string> ThetaProfileForce { get; set; } = new();
 
         public Dictionary<string, List<int>> RequestTargetPortfolioOnMinAfterOpen { get; set; }
+
+        /// <summary>
+        /// Theta-capture profile only: daily target-portfolio rebalance schedule, HH:MM ET clock
+        /// times. Sent to Mind on the request (`scheduled_rebalances`) and also scheduled locally so
+        /// Lean requests a target at each cut. Default 10:05 matches THETA_SCHEDULED_REBALANCES.
+        /// Env: <c>ScheduledRebalances=10:05,14:30</c>.
+        /// </summary>
+        public List<string> ScheduledRebalances { get; set; } = new List<string>();
+
         /// <summary>
         /// Theta-capture quoting blackout windows, ET time-of-day, applied to the theta profile only.
         /// Shape matches RequestTargetPortfolioOnMinAfterOpen: per-underlying override with a "_" default;
@@ -470,6 +501,8 @@ namespace QuantConnect.Algorithm.CSharp.Core
         public double OfiBurstBufferSeconds { get; set; } = 5.0;
         /// <summary>Heartbeat log interval while offline, seconds.</summary>
         public double OfiBurstHeartbeatSeconds { get; set; } = 5.0;
+        /// <summary>ALIVE log interval while online (<=0 disables), seconds.</summary>
+        public double OfiBurstAliveLogSeconds { get; set; } = 300.0;
         /// <summary>Minimum interval between blocked-gate log lines per (underlying, gate), seconds.</summary>
         public double OfiBurstBlockedLogThrottleSeconds { get; set; } = 1.0;
         /// <summary>Minimum interval between timer-extension log lines per underlying, seconds.</summary>
@@ -481,5 +514,77 @@ namespace QuantConnect.Algorithm.CSharp.Core
 
         public Dictionary<string, decimal> UnderlyingMovedX2RequestTargetPortfolio { get; set; }
         public Dictionary<string, decimal> UnderlyingMovedX2CheckDeltaRiskExceedingBand { get; set; }
+
+        /// <summary>
+        /// IBKR conditional-cancel protection for resting option Limit orders. When &gt; 0, each option
+        /// Limit order is submitted with two OR-linked IB PriceConditions on the underlying stock
+        /// (conditionsCancelOrder=true): cancel when spot moves below or above spot +/- halfRange,
+        /// where halfRange = max(OptionCancelBandMinHalfRange,
+        /// max(|delta|, OptionCancelBandDeltaFloor) * spot * bps / 10000).
+        /// Value is in basis points of spot per unit of delta (10 = 0.10%); per underlying,
+        /// "_" is the default. 0 (default) disables. Condition thresholds are attached when the
+        /// order is submitted (IB does not support changing conditions on a working order).
+        /// </summary>
+        public Dictionary<string, double> OptionCancelBandHalfRangeBps { get; set; } =
+            new Dictionary<string, double> { { AlgoConfig.CfgDefault, 0.0 } };
+
+        /// <summary>Floor applied to |option delta| when scaling the cancel band (default 0.5).</summary>
+        public double OptionCancelBandDeltaFloor { get; set; } = 1.0;
+
+        /// <summary>Floor for the cancel-band half range, in price units of the underlying.</summary>
+        public decimal OptionCancelBandMinHalfRange { get; set; } = 0m;
+
+        /// <summary>IB price trigger method for the cancel band (BidAsk by default; Last is IB's stock default).</summary>
+        public InteractiveBrokersTriggerMethod OptionCancelBandTriggerMethod { get; set; } = InteractiveBrokersTriggerMethod.BidAsk;
+
+        /// <summary>
+        /// How long an option contract stays off the market after its resting limit order is cancelled
+        /// by the IB conditional cancel band. The sweep clock and spread buffer are preserved across
+        /// the gap; after this wait the contract resumes quoting with the same sweep anchors. 0
+        /// disables the explicit wait (resumes on the next signal pass). Seconds.
+        /// </summary>
+        public double OptionCancelBandWaitSeconds { get; set; } = 30.0;
+
+        /// <summary>
+        /// Condition-only refresh threshold as a fraction of the cancel band half-range. As spot
+        /// moves, the band is re-anchored around the current mid even when the limit price has not
+        /// changed, once the spot has drifted this fraction of the half-range from the band centre.
+        /// 0 disables condition-only refreshes (band refreshed only on limit price updates).
+        /// </summary>
+        public double OptionCancelBandReanchorFraction { get; set; } = 0.5;
+
+        public double OptionCancelBandHalfRangeBpsFor(string ticker)
+        {
+            if (OptionCancelBandHalfRangeBps == null)
+            {
+                return 0.0;
+            }
+            if (OptionCancelBandHalfRangeBps.TryGetValue(ticker, out double bps))
+            {
+                return bps;
+            }
+            return OptionCancelBandHalfRangeBps.TryGetValue(AlgoConfig.CfgDefault, out bps) ? bps : 0.0;
+        }
+
+        /// <summary>
+        /// Enable 2-leg COB combo limit orders constructed from opposite-delta-sign single-leg
+        /// option limit orders. Applies to live/paper and backtests; set false to disable.
+        /// </summary>
+        public bool ComboQuotingEnabled { get; set; } = true;
+
+        /// <summary>
+        /// Flat price improvement for COB combo limits, in USD per share PER LEG PER SIDE.
+        /// 0.05 = 5 cents per leg, so a 2-leg combo is improved by 10 cents per side
+        /// (10 cents per share = $10 per combo contract). This is an absolute price offset,
+        /// not a fraction or basis points.
+        /// </summary>
+        public decimal ComboQuoteDiscountPerLeg { get; set; } = 0.05m;
+
+        /// <summary>
+        /// On live startup, cancel pre-existing open broker orders for the underlyings this job is
+        /// configured to trade before the first strategy cycle. Leftover BAG/option orders from a
+        /// previous container otherwise occupy contracts and cause IB error 201 / stale combos.
+        /// </summary>
+        public bool CancelExistingOpenOrdersOnStartup { get; set; } = true;
     }
 }

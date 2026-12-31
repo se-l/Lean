@@ -55,6 +55,15 @@ namespace QuantConnect.Algorithm.CSharp.Core.Pricing
                 Reset();
             }
         }
+        /// <summary>
+        /// A condition cancel parks the quote: no live order, but keep WorstIV/LastQuoteWorstIV so the
+        /// next submission resumes the intra-spread walk instead of restarting at the touch.
+        /// </summary>
+        public void ParkForConditionCancel()
+        {
+            HasLiveOrder = false;
+        }
+
         private double InitWorstIV()
         {
             if (_algo.IsWarmingUp) return 0;

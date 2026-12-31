@@ -13,6 +13,8 @@
  * limitations under the License.
 */
 
+using System.Collections.Generic;
+using System.Linq;
 using QuantConnect.Interfaces;
 
 namespace QuantConnect.Orders
@@ -54,11 +56,31 @@ namespace QuantConnect.Orders
         public bool OutsideRegularTradingHours { get; set; }
 
         /// <summary>
+        /// Interactive Brokers order conditions (absolute price conditions on specified contracts).
+        /// Evaluated by IB, not by Lean.
+        /// </summary>
+        public List<InteractiveBrokersPriceCondition> Conditions { get; set; }
+
+        /// <summary>
+        /// True (default) to cancel the order when the attached conditions are met; false to use
+        /// the conditions for submission instead. IB only supports conditional cancellation for
+        /// limit orders.
+        /// </summary>
+        public bool ConditionsCancelOrder { get; set; } = true;
+
+        /// <summary>
+        /// True to evaluate the conditions outside of regular trading hours as well.
+        /// </summary>
+        public bool ConditionsIgnoreRth { get; set; }
+
+        /// <summary>
         /// Returns a new instance clone of this object
         /// </summary>
         public override IOrderProperties Clone()
         {
-            return (InteractiveBrokersOrderProperties)MemberwiseClone();
+            var clone = (InteractiveBrokersOrderProperties)MemberwiseClone();
+            clone.Conditions = Conditions?.Select(condition => condition.Clone()).ToList();
+            return clone;
         }
     }
 }

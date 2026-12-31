@@ -41,6 +41,10 @@ namespace QuantConnect.Algorithm.CSharp.Core.Risk
         private const uint CapVegaProfile = 4;
         private const uint CapConfig = 8;
         private const uint CapAttribution = 32;
+        // v2 attribution schema: pnl_vanna is the TAYLOR greek vanna, pnl_cross is the repriced
+        // factor cross; pnl_var/pnl_var2 are implied-variance Taylor terms; pnl_trade is a
+        // diagnostic (dq*(mid-fill)) and never additive.
+        private const uint CapAttrV2 = 128;
 
         private static readonly double[] Shocks =
             Enumerable.Range(-20, 41).Select(i => i / 100.0).ToArray();
@@ -49,18 +53,38 @@ namespace QuantConnect.Algorithm.CSharp.Core.Risk
         private readonly Dictionary<Symbol, RiskProfile> _profiles = new();
         private readonly Dictionary<string, uint> _ordinals = new();
         private readonly Dictionary<string, decimal> _lastPnl = new();
-        private readonly Dictionary<string, AttrState> _prevAttribution = new();
-        // Repriced factor decomposition state (Lean counterpart of Fino.Observation._reprice_rectangle):
-        // the previous observation's (spot, iv, mid) per position life.
-        private readonly Dictionary<string, FactorState> _prevFactor = new();
+        // Previous observation's book per series, keyed by Symbol.Value. Attribution is computed
+        // from the book held INTO the interval (Fino's previous-step convention), plus the trades
+        // that changed it, so closed/replaced legs and trade P&L are included instead of dropped.
+        private readonly Dictionary<string, Dictionary<string, LegSnapshot>> _prevLegs = new();
+        private readonly Dictionary<string, DateTime> _prevTs = new();
 
-        private sealed class FactorState
+        /// <summary>One leg as observed at an instant — the state a Taylor expansion starts from.</summary>
+        private sealed class LegSnapshot
         {
-            public DateTime Life;
-            public double Spot;
-            public double Iv;
-            public double Mid;
+            public Symbol Symbol;
+            public bool IsOption;
+            public decimal Quantity;
+            public double Multiplier;
+            public double Spot;       // underlying mid
+            public double Mid;        // option/equity mid
+            public double Iv;         // decimal implied volatility (0 when absent/equity)
             public DateTime Ts;
+            public DateTime Expiry;
+            public double Strike;
+            public bool IsCall;
+            public bool HasGreeks;
+            public double Delta, Gamma, Theta, ThetaDecay, Vega, Volga, Vanna, VegaDecay, Charm,
+                Speed, Color, Zomma, Rho, DeltaIvds;
+        }
+
+        /// <summary>Running sums for one symbol row of one interval.</summary>
+        private sealed class AttrAccum
+        {
+            public double Delta, Gamma, Theta, ThetaDecay, Var, Var2, Vanna, VegaDecay, Charm,
+                Speed, Color, Zomma, Rho, DeltaIvds;
+            public double Time, Clock, SpotF, VolF, CrossF, Basis, FactorExplain;
+            public double ActualMid, TradeDiag, Spread, Fee;
         }
 
         private static double NormCdf(double x)
@@ -72,16 +96,22 @@ namespace QuantConnect.Algorithm.CSharp.Core.Risk
             return x >= 0 ? 1.0 - p : p;
         }
 
-        /// <summary>Black-Scholes price (carry = 0), per share. T in years, sigma in decimal.</summary>
-        private static double BsPrice(double S, double K, double T, double sigma, bool call)
+        /// <summary>Black-Scholes price in TOTAL implied variance w = sigma^2 * T (per share).</summary>
+        private static double BsTotalVariancePrice(double S, double K, double T, double variance, bool call)
         {
             if (!(S > 0) || !(K > 0)) return 0.0;
-            if (!(T > 0) || !(sigma > 0)) return Math.Max(call ? S - K : K - S, 0.0);
-            double v = sigma * Math.Sqrt(T);
-            double d1 = (Math.Log(S / K) + 0.5 * sigma * sigma * T) / v;
-            double d2 = d1 - v;
+            double w = variance * T;
+            if (!(w > 1e-14)) return Math.Max(call ? S - K : K - S, 0.0);
+            double sqrtW = Math.Sqrt(w);
+            double d1 = (Math.Log(S / K) + 0.5 * w) / sqrtW;
+            double d2 = d1 - sqrtW;
             return call ? S * NormCdf(d1) - K * NormCdf(d2) : K * NormCdf(-d2) - S * NormCdf(-d1);
         }
+
+        private static double Finite(double x) => double.IsFinite(x) ? x : 0.0;
+
+        private static double PositiveOr(double x, double fallback) =>
+            double.IsFinite(x) && x > 1e-9 ? x : fallback;
         private readonly HashSet<string> _seriesWritten = new();
         private readonly HttpClient _http;
         private readonly string _url;
@@ -93,14 +123,6 @@ namespace QuantConnect.Algorithm.CSharp.Core.Risk
         private bool _disabled;
         private long _written;
         private long _failed;
-
-        private sealed class AttrState
-        {
-            public DateTime Life;
-            public double[] Components;
-            public double Total;
-            public decimal Actual;
-        }
 
         private static string Setting(string key, string envKey, string fallback)
         {
@@ -170,27 +192,39 @@ namespace QuantConnect.Algorithm.CSharp.Core.Risk
             }
             List<Position> options = positions.Where(p => p.SecurityType == SecurityType.Option).ToList();
 
-            // Interval attribution first: its spread/fee components are the observation's costs.
-            List<AttributionRow> attribution = BuildAttribution(seriesId, ordinal, positions);
-            decimal costSpread = -attribution.Sum(a => a.PnLSpread);
-            // Cost split: option commissions/fees vs the equity HEDGE's own fees (its spread cost is
-            // zero — the equity tape has no mid to measure against). The hedge row is the row named
-            // for the underlying; every option row is an OCC symbol.
-            decimal costFee = -attribution.Where(a => a.Symbol != underlying.Value).Sum(a => a.PnLFee);
-            decimal costHedge = -attribution.Where(a => a.Symbol == underlying.Value).Sum(a => a.PnLFee);
-
-            decimal spot = _algo.Securities[underlying].Price;
+            decimal spot = _algo.MidPrice(underlying);
             decimal cash = _algo.Portfolio.Cash;
             decimal nlv = _algo.Portfolio.TotalPortfolioValue;
             decimal optionsValue = options.Sum(p => p.ValueMid);
             decimal equityQty = _algo.Portfolio[underlying].Quantity;
             decimal margin = _algo.Portfolio.TotalMarginUsed;
             decimal startValue = _algo.TotalPortfolioValueSinceStart;
-            decimal pnl = nlv - startValue;
-            decimal pnlStep = _lastPnl.TryGetValue(seriesId, out decimal previousPnl) ? pnl - previousPnl : pnl;
-            _lastPnl[seriesId] = pnl;
             decimal recomputedNlv = cash + optionsValue + equityQty * spot;
             decimal recomputedPnl = recomputedNlv - startValue;
+            // `Portfolio.TotalPortfolioValue` at a fill-triggered observation can still be marked
+            // from the fill/last-trade price (before the next quote updates Security.Price): the
+            // reported NLV then misses the full bid/ask cost for one snapshot and catches it back
+            // at the next one. Attribution is built from MID marks (`ValueMid`, `MidPrice`), so the
+            // step baseline must be the same mid-marked value or the mismatch lands in the plug.
+            decimal pnl = recomputedPnl;
+            decimal pnlStep = _lastPnl.TryGetValue(seriesId, out decimal previousPnl) ? pnl - previousPnl : pnl;
+            _lastPnl[seriesId] = pnl;
+
+            // Interval attribution from the book held into this interval plus the trades that
+            // changed it. Costs are part of the rows' actual P&L, so observation costs are read
+            // back from the same rows (single source of truth).
+            Dictionary<string, LegSnapshot> currentBook = CaptureBook(positions, (double)spot, ts);
+            List<AttributionRow> attribution = BuildAttribution(seriesId, ordinal, underlying, currentBook, ts, pnlStep);
+            decimal costSpread = SafeDecimal(-attribution.Sum(a => a.PnLSpread));
+            // Cost split: option commissions/fees vs the equity HEDGE's own fees (its spread cost is
+            // zero — the equity tape has no mid to measure against). The hedge row is the row named
+            // for the underlying; every option row is an OCC symbol.
+            decimal costFee = SafeDecimal(-attribution
+                .Where(a => a.Symbol != underlying.Value && !a.Symbol.StartsWith("__", StringComparison.Ordinal))
+                .Sum(a => a.PnLFee));
+            decimal costHedge = SafeDecimal(-attribution
+                .Where(a => a.Symbol == underlying.Value)
+                .Sum(a => a.PnLFee));
 
             var vegaProfile = options
                 .Where(p => p.Expiry.HasValue)
@@ -203,7 +237,7 @@ namespace QuantConnect.Algorithm.CSharp.Core.Risk
             string timestamp = tsUtc.ToString("yyyy-MM-dd HH:mm:ss.fff", CultureInfo.InvariantCulture);
             string session = ts.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
             string surfaceTimestamp = "1970-01-01 00:00:00.000";
-            uint caps = CapPositions | CapStress | CapVegaProfile | CapConfig | CapAttribution;
+            uint caps = CapPositions | CapStress | CapVegaProfile | CapConfig | CapAttribution | CapAttrV2;
             long version = ToUnixMs(DateTime.UtcNow);
 
             if (_seriesWritten.Add(seriesId))
@@ -393,7 +427,7 @@ namespace QuantConnect.Algorithm.CSharp.Core.Risk
 
         private string BuildAttributionBody(string seriesId, uint ordinal, List<AttributionRow> rows, long version)
         {
-            var sb = new StringBuilder(rows.Count * 512);
+            var sb = new StringBuilder(rows.Count * 640);
             for (int i = 0; i < rows.Count; i++)
             {
                 AttributionRow r = rows[i];
@@ -402,13 +436,23 @@ namespace QuantConnect.Algorithm.CSharp.Core.Risk
                 AppendString(sb, "series_id", seriesId); sb.Append(',');
                 AppendNumber(sb, "ordinal", ordinal); sb.Append(',');
                 AppendString(sb, "symbol", r.Symbol); sb.Append(',');
+                // Synthetic/equity rows have no expiry; ClickHouse Date rejects "" (the JSONEachRow
+                // parse aborts the whole attribution batch), so use the schema's epoch sentinel.
+                AppendString(sb, "expiry", string.IsNullOrEmpty(r.Expiry) ? "1970-01-01" : r.Expiry); sb.Append(',');
+                AppendNumber(sb, "tenor", r.Tenor); sb.Append(',');
+                AppendString(sb, "contract", r.Contract); sb.Append(',');
+                AppendString(sb, "iv_source", r.IvSource); sb.Append(',');
                 AppendNumber(sb, "quantity", r.Quantity); sb.Append(',');
                 AppendNumber(sb, "pnl_delta", r.PnLDelta); sb.Append(',');
                 AppendNumber(sb, "pnl_theta", r.PnLTheta); sb.Append(',');
                 AppendNumber(sb, "pnl_vega", r.PnLVega); sb.Append(',');
                 AppendNumber(sb, "pnl_gamma", r.PnLGamma); sb.Append(',');
                 AppendNumber(sb, "pnl_vanna", r.PnLVanna); sb.Append(',');
+                AppendNumber(sb, "pnl_cross", r.PnLCross); sb.Append(',');
                 AppendNumber(sb, "pnl_volga", r.PnLVolga); sb.Append(',');
+                AppendNumber(sb, "pnl_var", r.PnLVar); sb.Append(',');
+                AppendNumber(sb, "pnl_var2", r.PnLVar2); sb.Append(',');
+                AppendNumber(sb, "pnl_vega_decay", r.PnLVegaDecay); sb.Append(',');
                 AppendNumber(sb, "pnl_charm", r.PnLCharm); sb.Append(',');
                 AppendNumber(sb, "pnl_theta_decay", r.PnLThetaDecay); sb.Append(',');
                 AppendNumber(sb, "pnl_speed", r.PnLSpeed); sb.Append(',');
@@ -427,18 +471,438 @@ namespace QuantConnect.Algorithm.CSharp.Core.Risk
                 AppendNumber(sb, "pnl_vol", r.PnLVol); sb.Append(',');
                 AppendNumber(sb, "pnl_basis", r.PnLBasis); sb.Append(',');
                 AppendNumber(sb, "pnl_explain", r.PnLExplain); sb.Append(',');
+                AppendNumber(sb, "pnl_trade", r.PnLTrade); sb.Append(',');
                 AppendNumber(sb, "version", version);
                 sb.Append('}');
             }
             return sb.ToString();
         }
 
+        /// <summary>Snapshot of the book held at one observation, keyed by Symbol.Value.</summary>
+        private Dictionary<string, LegSnapshot> CaptureBook(List<Position> positions, double spot, DateTime ts)
+        {
+            var book = new Dictionary<string, LegSnapshot>();
+            foreach (Position p in positions)
+            {
+                LegSnapshot s;
+                try
+                {
+                    s = new LegSnapshot
+                    {
+                        Symbol = p.Symbol,
+                        IsOption = p.SecurityType == SecurityType.Option,
+                        Quantity = p.Quantity,
+                        Multiplier = (double)p.Multiplier,
+                        Ts = ts,
+                        Spot = spot,
+                        Mid = Finite((double)p.Mid1),
+                        Expiry = p.Expiry ?? DateTime.MinValue,
+                        Strike = p.StrikePrice.HasValue ? (double)p.StrikePrice.Value : 0.0,
+                        IsCall = p.OptionRight == OptionRight.Call,
+                    };
+                    if (s.IsOption)
+                    {
+                        s.Iv = Finite((double)p.IVMid1);
+                    }
+                }
+                catch
+                {
+                    // Unreadable mark: leave the leg out; the interval's residual plug exposes it.
+                    continue;
+                }
+                if (s.IsOption && s.Iv > 1e-6)
+                {
+                    // A greek failure must not drop the leg's marks from attribution: keep the
+                    // snapshot and let the Taylor residual show the missing expansion.
+                    try
+                    {
+                        GreeksPlus g = p.GetGreeks1();
+                        s.Delta = Finite(g.Delta);
+                        s.Gamma = Finite(g.Gamma);
+                        s.Theta = Finite(g.Theta);
+                        s.ThetaDecay = Finite(g.ThetaDecay);
+                        s.Vega = Finite(g.Vega);
+                        s.Volga = Finite(g.DIV2);
+                        s.Vanna = Finite(g.DDeltadIV);
+                        s.VegaDecay = Finite(g.VegaDecay);
+                        s.Charm = Finite(g.DeltaDecay);
+                        s.Speed = Finite(g.DS3);
+                        s.Color = Finite(g.GammaDecay);
+                        s.Zomma = Finite(g.DS2dIV);
+                        s.Rho = Finite(g.Rho);
+                        s.HasGreeks = true;
+                    }
+                    catch
+                    {
+                        s.HasGreeks = false;
+                    }
+                }
+                book[p.Symbol.Value] = s;
+            }
+            return book;
+        }
+
+        /// <summary>Snapshot of a fill as the start state of a trade segment.</summary>
+        private static LegSnapshot SnapshotFromTrade(Trade t, double fallbackSpot, LegSnapshot fallback)
+        {
+            var s = new LegSnapshot
+            {
+                Symbol = t.Symbol,
+                IsOption = t.SecurityType == SecurityType.Option,
+                Quantity = t.Quantity,
+                Multiplier = (double)t.Multiplier,
+                Ts = t.Ts0,
+                Expiry = t.Expiry ?? (fallback?.Expiry ?? DateTime.MinValue),
+                Strike = t.StrikePrice.HasValue ? (double)t.StrikePrice.Value : (fallback?.Strike ?? 0.0),
+                IsCall = t.OptionRight == OptionRight.Call,
+            };
+            double mid = Finite((double)t.Mid0);
+            if (!(mid > 0)) mid = Finite((double)t.P0);
+            if (!(mid > 0)) mid = fallback?.Mid ?? 0.0;
+            double spot = Finite((double)t.Mid0Underlying);
+            if (!(spot > 0)) spot = fallbackSpot > 0 ? fallbackSpot : (fallback?.Spot ?? 0.0);
+            double iv = Finite(t.IVMid0);
+            if (!(iv > 0)) iv = fallback?.Iv ?? 0.0;
+            s.Mid = mid;
+            s.Spot = spot;
+            s.Iv = iv;
+            if (s.IsOption && iv > 1e-6)
+            {
+                try
+                {
+                    GreeksPlus g = t.Greeks;
+                    s.Delta = Finite(g.Delta);
+                    s.Gamma = Finite(g.Gamma);
+                    s.Theta = Finite(g.Theta);
+                    s.ThetaDecay = Finite(g.ThetaDecay);
+                    s.Vega = Finite(g.Vega);
+                    s.Volga = Finite(g.DIV2);
+                    s.Vanna = Finite(g.DDeltadIV);
+                    s.VegaDecay = Finite(g.VegaDecay);
+                    s.Charm = Finite(g.DeltaDecay);
+                    s.Speed = Finite(g.DS3);
+                    s.Color = Finite(g.GammaDecay);
+                    s.Zomma = Finite(g.DS2dIV);
+                    s.Rho = Finite(g.Rho);
+                    s.HasGreeks = true;
+                }
+                catch
+                {
+                    s.HasGreeks = false;
+                }
+            }
+            return s;
+        }
+
         /// <summary>
-        /// Interval attribution: cumulative <see cref="PnLExplain"/> at this observation minus the
-        /// previous observation for the same position life. `Trade0.Ts0` is the life key; when a
-        /// position is replaced by a trade the baseline resets and the new interval is the full
-        /// current cumulative (which starts at the trade).
+        /// Reprice one contract from a start state to an end state in TOTAL IMPLIED VARIANCE
+        /// w = sigma^2 * T (the same parameterisation as the variance-time surface). Returns
+        /// per-share price differences; the caller multiplies by qty * multiplier.
         /// </summary>
+        private static bool TryFactor(
+            LegSnapshot a, double S1, double M1, double iv1, DateTime ts1,
+            out double time, out double clock, out double spot, out double vol, out double cross, out double basis)
+        {
+            time = clock = spot = vol = cross = basis = 0.0;
+            if (a == null || !a.IsOption) return false;
+            if (!(a.Spot > 0) || !(a.Strike > 0) || !(a.Iv > 1e-6)) return false;
+            double iv0 = a.Iv;
+            double ivEnd = PositiveOr(iv1, iv0);
+            double S0 = a.Spot, M0 = a.Mid;
+            double days0 = (a.Expiry - a.Ts).TotalDays;
+            double days1 = (a.Expiry - ts1).TotalDays;
+            double T0 = Math.Max(days0, 0.5) / 365.0;
+            double T1 = Math.Max(days1, 0.5) / 365.0;
+            double v0 = iv0 * iv0;
+            double v1 = ivEnd * ivEnd;
+            double P0 = BsTotalVariancePrice(S0, a.Strike, T0, v0, a.IsCall);
+            double PA0 = BsTotalVariancePrice(S0, a.Strike, T1, v0, a.IsCall);
+            double PA1 = BsTotalVariancePrice(S1, a.Strike, T1, v0, a.IsCall);
+            double PB0 = BsTotalVariancePrice(S0, a.Strike, T1, v1, a.IsCall);
+            double PB1 = BsTotalVariancePrice(S1, a.Strike, T1, v1, a.IsCall);
+            double tauD = VarianceClock.TauBetweenOrNaN(a.Symbol.ID.Symbol, a.Ts, ts1);
+            if (double.IsNaN(tauD))
+            {
+                time = PA0 - P0;
+                clock = 0.0;
+            }
+            else
+            {
+                double Ttau = Math.Max(days0 - tauD, 0.5) / 365.0;
+                double Ptau = BsTotalVariancePrice(S0, a.Strike, Ttau, v0, a.IsCall);
+                time = Ptau - P0;
+                clock = PA0 - Ptau;
+            }
+            spot = 0.5 * ((PA1 - PA0) + (PB1 - PB0));
+            vol = 0.5 * ((PB0 - PA0) + (PB1 - PA1));
+            cross = (PA1 - PA0) - (PB1 - PB0);
+            basis = (M1 - M0) - (PB1 - P0);
+            return true;
+        }
+
+        private static void AddOptionSegment(
+            AttrAccum acc, LegSnapshot start, double endSpot, double endMid, double endIv, DateTime endTs, double weight)
+        {
+            if (start == null || weight == 0.0) return;
+            double S0 = Finite(start.Spot), M0 = Finite(start.Mid);
+            double S1 = Finite(endSpot), M1 = Finite(endMid);
+            double dS = S1 - S0;
+            double dT = (endTs - start.Ts).TotalDays;
+            double iv0 = PositiveOr(start.Iv, 0.0);
+            double iv1 = PositiveOr(endIv, iv0);
+
+            acc.ActualMid += weight * (M1 - M0);
+            if (!start.HasGreeks) return;
+
+            // Spot/time Taylor terms (calendar days, as GreeksPlus quotes theta per day).
+            acc.Delta += weight * start.Delta * dS;
+            acc.Gamma += weight * 0.5 * start.Gamma * dS * dS;
+            acc.Theta += weight * start.Theta * dT;
+            acc.ThetaDecay += weight * 0.5 * start.ThetaDecay * dT * dT;
+            acc.Charm += weight * start.Charm * dS * dT;
+            acc.Speed += weight * (1.0 / 6.0) * start.Speed * dS * dS * dS;
+            acc.Color += weight * 0.5 * start.Color * dT * dS * dS;
+
+            // Vol dimension in IMPLIED VARIANCE v = sigma^2 (not vol points):
+            //   P_v      = P_sigma / (2 sigma)
+            //   P_vv     = P_ss/(4v) - P_s/(4 v^(3/2))
+            // and equivalently for the mixed terms. This is the clean state variable the surface
+            // is calibrated in (total variance), and it removes the 1/sigma blow-up at low vol.
+            if (iv0 > 1e-6 && iv0 <= 5.0)
+            {
+                double v0 = iv0 * iv0;
+                double v1 = iv1 * iv1;
+                double dv = v1 - v0;
+                double vegaV = start.Vega / (2.0 * iv0);
+                double volgaV = start.Volga / (4.0 * v0) - start.Vega / (4.0 * v0 * iv0);
+                double vannaV = start.Vanna / (2.0 * iv0);
+                double vegaDecayV = start.VegaDecay / (2.0 * iv0);
+                double zommaV = start.Zomma / (2.0 * iv0);
+                acc.Var += weight * vegaV * dv;
+                acc.Var2 += weight * 0.5 * volgaV * dv * dv;
+                acc.Vanna += weight * vannaV * dS * dv;
+                acc.VegaDecay += weight * vegaDecayV * dv * dT;
+                acc.Zomma += weight * 0.5 * zommaV * dv * dS * dS;
+            }
+            acc.Rho += 0.0; // no rate input on this path
+
+            if (TryFactor(start, S1, M1, iv1, endTs, out double tm, out double ck, out double sp, out double vo,
+                    out double cr, out double bs))
+            {
+                acc.Time += weight * tm;
+                acc.Clock += weight * ck;
+                acc.SpotF += weight * sp;
+                acc.VolF += weight * vo;
+                acc.CrossF += weight * cr;
+                acc.Basis += weight * bs;
+                acc.FactorExplain += weight * ((M1 - M0) - (tm + ck + sp + vo + bs));
+            }
+        }
+
+        private List<AttributionRow> BuildAttribution(
+            string seriesId, uint ordinal, Symbol underlying,
+            Dictionary<string, LegSnapshot> currentBook, DateTime ts, decimal pnlStep)
+        {
+            var rows = new List<AttributionRow>();
+            Dictionary<string, LegSnapshot> prevBook =
+                _prevLegs.TryGetValue(seriesId, out var pb) ? pb : new Dictionary<string, LegSnapshot>();
+            DateTime? prevTs = _prevTs.TryGetValue(seriesId, out var pt) ? pt : (DateTime?)null;
+            double spotNow = Finite((double)_algo.MidPrice(underlying));
+
+            // Trades executed in (prevTs, ts] for this underlying. Trade.Ts0 is local algo time.
+            var tradesBySymbol = new Dictionary<string, List<Trade>>();
+            if (prevTs.HasValue && _algo.Trades != null)
+            {
+                foreach (var kv in _algo.Trades.ToArray())
+                {
+                    if (!string.Equals(kv.Key.ID.Symbol, underlying.Value, StringComparison.Ordinal)) continue;
+                    List<Trade> list = kv.Value;
+                    if (list == null) continue;
+                    foreach (Trade t in list)
+                    {
+                        if (t.Ts0 > prevTs.Value && t.Ts0 <= ts)
+                        {
+                            if (!tradesBySymbol.TryGetValue(kv.Key.Value, out var tl))
+                            {
+                                tl = new List<Trade>();
+                                tradesBySymbol[kv.Key.Value] = tl;
+                            }
+                            tl.Add(t);
+                        }
+                    }
+                }
+                foreach (var tl in tradesBySymbol.Values) tl.Sort((x, y) => x.Ts0.CompareTo(y.Ts0));
+            }
+
+            var keys = new HashSet<string>();
+            foreach (var k in prevBook.Keys) keys.Add(k);
+            foreach (var k in currentBook.Keys) keys.Add(k);
+            foreach (var k in tradesBySymbol.Keys) keys.Add(k);
+
+            double sumActual = 0.0;
+            foreach (string key in keys)
+            {
+                prevBook.TryGetValue(key, out LegSnapshot prev);
+                currentBook.TryGetValue(key, out LegSnapshot curr);
+                tradesBySymbol.TryGetValue(key, out List<Trade> trades);
+                trades ??= new List<Trade>();
+                if (prev == null && curr == null && trades.Count == 0) continue;
+
+                LegSnapshot lastTradeSnap = trades.Count > 0
+                    ? SnapshotFromTrade(trades[trades.Count - 1], spotNow, curr ?? prev)
+                    : null;
+                LegSnapshot endLeg = curr ?? lastTradeSnap ?? prev;
+                if (endLeg == null) continue;
+                bool isOption = (prev?.IsOption ?? curr?.IsOption ?? trades[0].Symbol.SecurityType == SecurityType.Option);
+                Symbol sym = prev?.Symbol ?? curr?.Symbol ?? trades[0].Symbol;
+                var acc = new AttrAccum();
+
+                if (isOption)
+                {
+                    if (prev != null && prev.Quantity != 0)
+                    {
+                        AddOptionSegment(acc, prev, endLeg.Spot, endLeg.Mid, endLeg.Iv, endLeg.Ts,
+                            (double)prev.Quantity * prev.Multiplier);
+                    }
+                    foreach (Trade t in trades)
+                    {
+                        LegSnapshot tSnap = SnapshotFromTrade(t, spotNow, endLeg);
+                        double w = (double)t.Quantity * t.Multiplier;
+                        AddOptionSegment(acc, tSnap, endLeg.Spot, endLeg.Mid, endLeg.Iv, endLeg.Ts, w);
+
+                        // Cost is booked on the fill itself: q*(mid - fill) is the P&L impact
+                        // (negative when crossing the spread). A missing two-sided quote has no
+                        // measurable mid, so no spread is invented for it.
+                        double bid = Finite((double)t.Bid0);
+                        double ask = Finite((double)t.Ask0);
+                        double midAtFill = Finite((double)t.Mid0);
+                        double fill = Finite((double)t.P0);
+                        if (bid > 0 && ask > 0 && midAtFill > 0)
+                        {
+                            acc.Spread += w * (midAtFill - fill);
+                        }
+                        acc.Fee += Finite((double)t.Fee);
+                        acc.TradeDiag += w * (endLeg.Mid - fill);
+                    }
+                }
+                else
+                {
+                    // Equity hedge: delta 1; its P&L is the spot move on the previous shares plus
+                    // the post-fill move on shares traded in the interval.
+                    if (prev != null && prev.Quantity != 0)
+                    {
+                        double dS = endLeg.Spot - prev.Spot;
+                        double w = (double)prev.Quantity * prev.Multiplier;
+                        acc.ActualMid += w * dS;
+                        acc.Delta += w * dS;
+                    }
+                    foreach (Trade t in trades)
+                    {
+                        LegSnapshot tSnap = SnapshotFromTrade(t, spotNow, endLeg);
+                        double w = (double)t.Quantity * t.Multiplier;
+                        double dS = endLeg.Spot - tSnap.Spot;
+                        acc.ActualMid += w * dS;
+                        acc.Delta += w * dS;
+                        acc.Fee += Finite((double)t.Fee);
+                        acc.TradeDiag += w * (endLeg.Spot - Finite((double)t.P0));
+                    }
+                }
+
+                double spread = Finite(acc.Spread);
+                double fee = Finite(acc.Fee);
+                double pnlActual = Finite(acc.ActualMid + spread + fee);
+                double model;
+                if (isOption)
+                {
+                    model = Finite(acc.Delta + acc.Gamma + acc.Theta + acc.ThetaDecay + acc.Var + acc.Var2
+                                   + acc.Vanna + acc.VegaDecay + acc.Charm + acc.Speed + acc.Color
+                                   + acc.Zomma + acc.Rho + spread + fee);
+                }
+                else
+                {
+                    model = Finite(acc.Delta + spread + fee);
+                }
+                double residual = pnlActual - model;
+                double explain = isOption
+                    ? Finite(pnlActual - (acc.Time + acc.Clock + acc.SpotF + acc.VolF + acc.Basis + spread + fee))
+                    : 0.0;
+
+                double rowQty = prev != null
+                    ? (double)prev.Quantity
+                    : curr != null ? (double)curr.Quantity : trades.Sum(t => (double)t.Quantity);
+
+                var row = new AttributionRow
+                {
+                    Symbol = isOption ? OccSymbol(sym) : underlying.Value,
+                    Quantity = rowQty,
+                    PnLDelta = Finite(acc.Delta),
+                    PnLTheta = Finite(acc.Theta),
+                    PnLVega = 0.0,   // legacy vol-space column: superseded by pnl_var/pnl_var2
+                    PnLGamma = Finite(acc.Gamma),
+                    PnLVanna = Finite(acc.Vanna),   // greek vanna in implied-variance space
+                    PnLCross = Finite(acc.CrossF),  // factor (repriced) discrete cross
+                    PnLVolga = 0.0,
+                    PnLVar = Finite(acc.Var),
+                    PnLVar2 = Finite(acc.Var2),
+                    PnLVegaDecay = Finite(acc.VegaDecay),
+                    PnLCharm = Finite(acc.Charm),
+                    PnLThetaDecay = Finite(acc.ThetaDecay),
+                    PnLSpeed = Finite(acc.Speed),
+                    PnLColor = Finite(acc.Color),
+                    PnLZomma = Finite(acc.Zomma),
+                    PnLDeltaIvds = 0.0, // diagnostic only; never part of the greek model
+                    PnLRho = Finite(acc.Rho),
+                    PnLSpread = spread,
+                    PnLFee = fee,
+                    PnLModel = model,
+                    PnLActual = pnlActual,
+                    PnLResidual = residual,
+                    PnLTime = Finite(acc.Time),
+                    PnLClock = Finite(acc.Clock),
+                    PnLSpot = Finite(acc.SpotF),
+                    PnLVol = Finite(acc.VolF),
+                    PnLBasis = Finite(acc.Basis),
+                    PnLExplain = explain,
+                    PnLTrade = Finite(acc.TradeDiag),
+                };
+                if (isOption)
+                {
+                    row.Contract = OccSymbol(sym);
+                    row.Expiry = endLeg.Expiry == DateTime.MinValue ? "1970-01-01" : endLeg.Expiry.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+                    row.Tenor = (int)Math.Round((endLeg.Expiry - ts).TotalDays);
+                    row.IvSource = endLeg.Iv > 0 ? "mid_iv_to_variance" : string.Empty;
+                }
+                rows.Add(row);
+                sumActual += pnlActual;
+            }
+
+            // The portfolio's own pnl_step is authoritative. Any part the book/trade walk did not
+            // allocate (cash interest, settlement, a leg we could not price) is shown explicitly
+            // on the same residual symbol Fino uses rather than silently disappearing.
+            double plug = Finite((double)pnlStep - sumActual);
+            rows.Add(new AttributionRow
+            {
+                Symbol = "__unexplained__",
+                Quantity = 0.0,
+                PnLActual = plug,
+                PnLModel = 0.0,
+                PnLResidual = plug,
+                PnLExplain = plug,
+            });
+
+            _prevLegs[seriesId] = currentBook;
+            _prevTs[seriesId] = ts;
+            return rows;
+        }
+
+        private static decimal SafeDecimal(double x)
+        {
+            if (!double.IsFinite(x)) return 0m;
+            if (x > (double)decimal.MaxValue) return decimal.MaxValue;
+            if (x < (double)decimal.MinValue) return decimal.MinValue;
+            return (decimal)x;
+        }
+
         /// <summary>OCC contract key ("O:CRWD261218P00240000") — the Fino `contract_key` format.</summary>
         private static string OccSymbol(Symbol symbol)
         {
@@ -447,140 +911,6 @@ namespace QuantConnect.Algorithm.CSharp.Core.Risk
             string right = id.OptionRight == OptionRight.Call ? "C" : "P";
             long strike = (long)Math.Round(id.StrikePrice * 1000m, MidpointRounding.AwayFromZero);
             return $"O:{id.Symbol}{id.Date:yyMMdd}{right}{strike:D8}";
-        }
-
-        private List<AttributionRow> BuildAttribution(string seriesId, uint ordinal, List<Position> positions)
-        {
-            var rows = new List<AttributionRow>(positions.Count);
-            foreach (Position p in positions)
-            {
-                PnLExplain e;
-                try
-                {
-                    e = p.PnLExplain;
-                }
-                catch
-                {
-                    continue;
-                }
-
-                double[] current =
-                {
-                    e.PnLDelta, e.PnLTheta, e.PnLVega, e.PnLGamma, e.PnLVanna, e.PnLVolga,
-                    e.PnLDeltaDecay, e.PnLThetaDecay, e.PnLdS3, e.PnLGammaDecay, e.PnLdGammaDIV,
-                    e.PnLDeltaIVdS, e.PnLRho, (double)e.PnLDeltaFillMid, (double)e.PnLFee,
-                };
-                double currentTotal = e.PnLTotal;
-                decimal currentActual = p.PnL;
-                string key = seriesId + "|" + p.Symbol.Value;
-                bool sameLife = _prevAttribution.TryGetValue(key, out AttrState previous) &&
-                                previous.Life == p.Trade0.Ts0;
-
-                double[] interval = new double[current.Length];
-                for (int i = 0; i < current.Length; i++)
-                {
-                    interval[i] = sameLife ? current[i] - previous.Components[i] : current[i];
-                }
-                double total = sameLife ? currentTotal - previous.Total : currentTotal;
-                decimal actual = sameLife ? currentActual - previous.Actual : currentActual;
-
-                // ── repriced factor decomposition (option legs only) ──
-                // Six Black-Scholes reprices of the contract — P0 at (T0,S0,σ0), PA0 at (T1,S0,σ0),
-                // PA1 at (T1,S1,σ0), PB0 at (T1,S0,σ1), PB1 at (T1,S1,σ1) — give exact differences:
-                // time = PA0−P0, spot = ½[(PA1−PA0)+(PB1−PB0)], vol = ½[(PB0−PA0)+(PB1−PA1)],
-                // cross = (PA1−PA0)−(PB1−PB0) (stored in pnl_vanna, as Fino does),
-                // basis = (m1−m0)−(PB1−P0), explain = actual − Σ. `clock` is 0 until the diurnal
-                // clock is ported (Lean is calendar-only today).
-                double fTime = 0.0, fClock = 0.0, fSpot = 0.0, fVol = 0.0, fBasis = 0.0;
-                double fExplain = 0.0, fCross = 0.0;
-                bool hasFactor = false;
-                if (p.SecurityType == SecurityType.Option && p.Expiry.HasValue)
-                {
-                    string fkey = seriesId + "|" + p.Symbol.Value;
-                    double S1 = (double)p.Mid1Underlying;
-                    double iv1 = p.IVMid1;
-                    double m1 = (double)p.Mid1;
-                    DateTime life = p.Trade0.Ts0;
-                    DateTime ts1 = p.Ts1;
-                    if (_prevFactor.TryGetValue(fkey, out FactorState pf) && pf.Life == life && pf.Ts < ts1)
-                    {
-                        double S0 = pf.Spot, iv0 = pf.Iv, m0 = pf.Mid;
-                        double T0 = Math.Max((p.Expiry.Value - pf.Ts).TotalDays, 0.5) / 365.0;
-                        double T1 = Math.Max((p.Expiry.Value - ts1).TotalDays, 0.5) / 365.0;
-                        double K = (double)p.StrikePrice;
-                        bool call = p.Right == OptionRight.Call;
-                        double P0 = BsPrice(S0, K, T0, iv0, call);
-                        double PA0 = BsPrice(S0, K, T1, iv0, call);
-                        double PA1 = BsPrice(S1, K, T1, iv0, call);
-                        double PB0 = BsPrice(S0, K, T1, iv1, call);
-                        double PB1 = BsPrice(S1, K, T1, iv1, call);
-                        double q = (double)p.Quantity * p.Multiplier;
-                        // Variance clock: tau in variance-days → the variance-time decay Ptau is
-                        // priced at T0 − tau (Fino's `_reprice_rectangle`); pnl_time = Ptau − P0,
-                        // pnl_clock = PA0 − Ptau (calendar-vs-variance mismatch). Without a profile
-                        // the calendar bucket is kept and clock stays 0.
-                        double tauD = VarianceClock.TauBetweenOrNaN(p.Symbol.ID.Symbol, pf.Ts, ts1);
-                        if (double.IsNaN(tauD))
-                        {
-                            fTime = q * (PA0 - P0);
-                            fClock = 0.0;
-                        }
-                        else
-                        {
-                            double Ttau = Math.Max((p.Expiry.Value - pf.Ts).TotalDays - tauD, 0.5) / 365.0;
-                            double Ptau = BsPrice(S0, K, Ttau, iv0, call);
-                            fTime = q * (Ptau - P0);
-                            fClock = q * (PA0 - Ptau);
-                        }
-                        fSpot = q * 0.5 * ((PA1 - PA0) + (PB1 - PB0));
-                        fVol = q * 0.5 * ((PB0 - PA0) + (PB1 - PA1));
-                        fCross = q * ((PA1 - PA0) - (PB1 - PB0));
-                        fBasis = q * ((m1 - m0) - (PB1 - P0));
-                        fExplain = q * (m1 - m0) - (fTime + fClock + fSpot + fVol + fBasis + fCross);
-                        hasFactor = true;
-                    }
-                    _prevFactor[fkey] = new FactorState { Life = life, Spot = S1, Iv = iv1, Mid = m1, Ts = ts1 };
-                }
-
-                rows.Add(new AttributionRow
-                {
-                    Symbol = OccSymbol(p.Symbol),
-                    Quantity = p.Quantity,
-                    PnLDelta = interval[0],
-                    PnLTheta = interval[1],
-                    PnLVega = interval[2],
-                    PnLGamma = interval[3],
-                    PnLVolga = interval[5],
-                    PnLCharm = interval[6],
-                    PnLThetaDecay = interval[7],
-                    PnLSpeed = interval[8],
-                    PnLColor = interval[9],
-                    PnLZomma = interval[10],
-                    PnLDeltaIvds = interval[11],
-                    PnLRho = interval[12],
-                    PnLSpread = (decimal)interval[13],
-                    PnLFee = (decimal)interval[14],
-                    PnLModel = total,
-                    PnLActual = actual,
-                    PnLResidual = actual - (decimal)total,
-                    PnLTime = fTime,
-                    PnLClock = fClock,
-                    PnLSpot = fSpot,
-                    PnLVol = fVol,
-                    PnLBasis = fBasis,
-                    PnLExplain = fExplain,
-                    PnLVanna = hasFactor ? fCross : interval[4],
-                });
-
-                _prevAttribution[key] = new AttrState
-                {
-                    Life = p.Trade0.Ts0,
-                    Components = current,
-                    Total = currentTotal,
-                    Actual = currentActual,
-                };
-            }
-            return rows;
         }
 
         private static void AppendVegaProfile(StringBuilder sb, List<(DateTime Date, decimal Vega)> profile)
@@ -699,35 +1029,45 @@ namespace QuantConnect.Algorithm.CSharp.Core.Risk
         public void Dispose() => _http.Dispose();
     }
 
-    /// <summary>One interval attribution row, already differenced against the prior observation.</summary>
+    /// <summary>One interval attribution row. All fields are interval P&L in USD.</summary>
     internal sealed class AttributionRow
     {
-        public string Symbol;
-        public decimal Quantity;
+        public string Symbol = string.Empty;
+        public string Expiry = string.Empty;
+        public int Tenor;
+        public string Contract = string.Empty;
+        public string IvSource = string.Empty;
+        public double Quantity;
+        // Taylor / greek model (P&L contributions, additive in pnl_model).
         public double PnLDelta;
         public double PnLTheta;
-        public double PnLVega;
+        public double PnLVega;     // legacy vol-space vega (0 on v2 rows)
         public double PnLGamma;
-        public double PnLVanna;
-        public double PnLVolga;
+        public double PnLVanna;    // GREEK vanna, implied-variance space
+        public double PnLVolga;    // legacy vol-space volga (0 on v2 rows)
+        public double PnLVar;      // first-order implied-variance term dP/dv * dv
+        public double PnLVar2;     // second-order implied-variance term 0.5 d2P/dv2 * dv^2
+        public double PnLVegaDecay;
         public double PnLCharm;
         public double PnLThetaDecay;
         public double PnLSpeed;
         public double PnLColor;
         public double PnLZomma;
-        public double PnLDeltaIvds;
+        public double PnLDeltaIvds; // diagnostic skew term; NEVER part of pnl_model
         public double PnLRho;
-        public decimal PnLSpread;
-        public decimal PnLFee;
+        public double PnLSpread;
+        public double PnLFee;
         public double PnLModel;
-        public decimal PnLActual;
-        public decimal PnLResidual;
+        public double PnLActual;
+        public double PnLResidual;
         // Repriced factor decomposition (exact differences; not part of pnl_model).
         public double PnLTime;
         public double PnLClock;
-        public double PnLSpot;
-        public double PnLVol;
-        public double PnLBasis;
-        public double PnLExplain;
+        public double PnLSpot;     // 1/2-averaged spot response (contains half the cross)
+        public double PnLVol;      // 1/2-averaged implied-variance response
+        public double PnLCross;    // discrete cross = (spot at old vol) - (spot at new vol); diagnostic
+        public double PnLBasis;    // market mid move - model reprice = mark vs model
+        public double PnLExplain;  // factor residual: actual - (time+clock+spot+vol+basis+costs)
+        public double PnLTrade;    // diagnostic dq*(mid-fill); NEVER additive (overlaps cost)
     }
 }

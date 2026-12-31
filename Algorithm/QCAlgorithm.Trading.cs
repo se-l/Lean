@@ -828,10 +828,13 @@ namespace QuantConnect.Algorithm
         /// <param name="limitPrice">The compound limit price to use for a ComboLimit order. This limit price will compared to the sum of the assets price in order to fill the order.</param>
         /// <param name="tag">String tag for the order (optional)</param>
         /// <param name="orderProperties">The order properties to use. Defaults to <see cref="DefaultOrderProperties"/></param>
+        /// <param name="ocaGroup">Optional One-Cancels-All group identifier for the combo order</param>
+        /// <param name="ocaType">One-Cancels-All behavior (0 to leave unset)</param>
         /// <returns>Sequence of order tickets, one for each leg</returns>
         /// <exception cref="ArgumentException">If the order type is neither ComboMarket, ComboLimit nor ComboLegLimit</exception>
         [DocumentationAttribute(TradingAndOrders)]
-        public List<OrderTicket> ComboLimitOrder(List<Leg> legs, int quantity, decimal limitPrice, string tag = "", IOrderProperties orderProperties = null)
+        public List<OrderTicket> ComboLimitOrder(List<Leg> legs, int quantity, decimal limitPrice, string tag = "", IOrderProperties orderProperties = null,
+            string ocaGroup = "", int ocaType = 0)
         {
             if (limitPrice == 0)
             {
@@ -843,7 +846,7 @@ namespace QuantConnect.Algorithm
                 throw new ArgumentException("ComboLimitOrder does not support limit prices for individual legs");
             }
 
-            return SubmitComboOrder(legs, quantity, limitPrice, asynchronous: true, tag, orderProperties);
+            return SubmitComboOrder(legs, quantity, limitPrice, asynchronous: true, tag, orderProperties, ocaGroup, ocaType);
         }
 
         private IEnumerable<OrderTicket> GenerateOptionStrategyOrders(OptionStrategy strategy, int strategyQuantity, bool asynchronous, string tag, IOrderProperties orderProperties)
@@ -886,7 +889,8 @@ namespace QuantConnect.Algorithm
             return SubmitComboOrder(legs, strategyQuantity, 0, asynchronous, tag, orderProperties);
         }
 
-        private List<OrderTicket> SubmitComboOrder(List<Leg> legs, decimal quantity, decimal limitPrice, bool asynchronous, string tag, IOrderProperties orderProperties)
+        private List<OrderTicket> SubmitComboOrder(List<Leg> legs, decimal quantity, decimal limitPrice, bool asynchronous, string tag, IOrderProperties orderProperties,
+            string ocaGroup = "", int ocaType = 0)
         {
             CheckComboOrderSizing(legs, quantity);
 
@@ -918,7 +922,9 @@ namespace QuantConnect.Algorithm
                     tag,
                     orderProperties ?? DefaultOrderProperties?.Clone(),
                     groupOrderManager: groupOrderManager,
-                    limitPrice: limitPrice);
+                    limitPrice: limitPrice,
+                    ocaGroup: ocaGroup,
+                    ocaType: ocaType);
 
                 // we execture pre order checks for all requests before submitting, so that if anything fails we are not left with half submitted combo orders
                 var response = PreOrderChecks(request);

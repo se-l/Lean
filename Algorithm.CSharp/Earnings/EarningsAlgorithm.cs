@@ -49,12 +49,10 @@ namespace QuantConnect.Algorithm.CSharp.Earnings
         private SurfaceStreamClient _surfaceStreamClient;
         private readonly Dictionary<(Symbol Symbol, string SurfaceId), DateTime> _lastSurfaceStreamTs = new();
         private readonly object _surfaceStreamGate = new();
-        private bool ExecuteScheduledTargetPortfolioFetch = true;
 
         /// <summary>
         /// Minimum spacing between automatic recovery requests for the same underlying. An empty
-        /// answer must not turn the restart watchdog into a request loop; this is the same 5 min
-        /// the empty last-transmission path already waits.
+        /// answer must not turn the restart watchdog into a request loop.
         /// </summary>
         private static readonly TimeSpan TargetPortfolioRecoveryInterval = TimeSpan.FromMinutes(5);
 
@@ -218,9 +216,12 @@ namespace QuantConnect.Algorithm.CSharp.Earnings
                 // Schedules Events only if a earnings release is in preparation
                 var releaseDate = NextReleaseDate(equity.Symbol, StartDate);
                 
-                foreach (int m in TargetPortfolioRequestMinutes(equity.Symbol))
+                foreach (TimeSpan requestTime in ScheduledTargetPortfolioTimes(equity.Symbol))
                 {
-                    Schedule.On($"FetchTargetPortfolios {m}", DateRules.EveryDay(symbolSubscribed), TimeRules.AfterMarketOpen(symbolSubscribed, minutesAfterOpen: m), FetchTargetPortfolios);
+                    string label = requestTime.TotalSeconds % 60 == 0
+                        ? $"{requestTime.Hours:00}:{requestTime.Minutes:00}"
+                        : $"{requestTime.Hours:00}:{requestTime.Minutes:00}:{requestTime.Seconds:00}";
+                    Schedule.On($"FetchTargetPortfolios {label}", DateRules.EveryDay(symbolSubscribed), TimeRules.At(requestTime), FetchTargetPortfolios);
                 }
                 
                 if (false && IsPreparingEarningsRelease(equity.Symbol) || Cfg.ThetaProfileEnabled)
@@ -346,9 +347,11 @@ namespace QuantConnect.Algorithm.CSharp.Earnings
         /// 2 Assumptions: Cannot quote on both sides of the spread and only 1 ticket per Symbol.
         /// </summary>
         /// <param name="orderEvent"></param>
-        private void HandleSpreadBuffers(OrderEvent orderEvent)
+        private void HandleSpreadBuffers(OrderEvent orderEvent, bool conditionCancel = false)
         {
-            OrderTicket ticket = orderEvent.Ticket;
+            OrderTicket ticket = orderEvent.Ticket ?? Transactions.GetOrderTicket(orderEvent.OrderId);
+            if (ticket == null) return;
+            if (ticket.OrderType is OrderType.ComboLimit or OrderType.ComboLegLimit) return;
             Symbol symbol = ticket.Symbol;
             if (symbol.SecurityType != SecurityType.Option) return;
 
@@ -363,7 +366,47 @@ namespace QuantConnect.Algorithm.CSharp.Earnings
                 buffers[symbol] = spreadBuffer;
             }
 
-            spreadBuffer.Update(ticket);
+            if (conditionCancel)
+            {
+                // A condition cancel keeps the contract off-market for a wait and then resumes the
+                // same sweep; keep the intra-spread buffer position instead of resetting to the touch.
+                spreadBuffer.ParkForConditionCancel();
+            }
+            else
+            {
+                spreadBuffer.Update(ticket);
+            }
+        }
+
+        /// <summary>
+        /// True when a Canceled option order was taken out by the IB conditional cancel band rather
+        /// than by a Lean-side cancel (OFI, OCA, target change, EOD). In backtest the band is
+        /// simulated by SimulateOptionCancelBand, which cancels locally with an "IBCancelBand hit"
+        /// tag; in live IB cancels broker-side and there is no local cancel request.
+        /// </summary>
+        private bool IsConditionCanceledOptionOrder(OrderEvent orderEvent, OrderTicket ticket)
+        {
+            if (orderEvent.Status is not (OrderStatus.Canceled or OrderStatus.Invalid)) return false;
+            if (ticket == null || ticket.Symbol.SecurityType != SecurityType.Option) return false;
+            var conditions = ticket.Conditions;
+            if (conditions == null || conditions.Count == 0) return false;
+            if (!string.IsNullOrEmpty(orderEvent.Message) &&
+                orderEvent.Message.IndexOf("Conditional", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                return true;
+            }
+            if (orderEvent.Status != OrderStatus.Canceled) return false;
+            CancelOrderRequest cancelRequest = ticket.CancelRequest;
+            if (cancelRequest != null)
+            {
+                string tag = cancelRequest.Tag ?? string.Empty;
+                return tag.IndexOf("IBCancelBand", StringComparison.OrdinalIgnoreCase) >= 0;
+            }
+            // In backtest, SimulateOptionCancelBand cancels locally and sets the tag above; a
+            // Canceled conditioned order with no local CancelRequest is an OCA sibling cancelled by
+            // BacktestingBrokerage when another leg filled, not a condition cancel. In live, IB
+            // cancels broker-side on the condition and there is no local cancel request.
+            return LiveMode;
         }
 
         /// <summary>
@@ -374,6 +417,20 @@ namespace QuantConnect.Algorithm.CSharp.Earnings
         {
             ConsumeSignal();
             OrderEvents.Add(orderEvent);
+
+            OrderTicket canceledTicket = null;
+            bool conditionCancel = false;
+            if (orderEvent.Status is OrderStatus.Canceled or OrderStatus.Invalid)
+            {
+                canceledTicket = orderEvent.Ticket ?? Transactions.GetOrderTicket(orderEvent.OrderId);
+                conditionCancel = IsConditionCanceledOptionOrder(orderEvent, canceledTicket);
+                var canceledConditions = canceledTicket?.Conditions;
+                if (canceledConditions != null && canceledConditions.Count > 0)
+                {
+                    Log($"{Time} IBCancelBand ORDER {orderEvent.Status.ToString().ToUpperInvariant()} {orderEvent.Symbol} " +
+                        $"LeanID={orderEvent.OrderId} message={orderEvent.Message} conditions=[{string.Join(" | ", canceledConditions)}]");
+                }
+            }
 
             (OrderEventWriters.TryGetValue(Underlying(orderEvent.Symbol), out OrderEventWriter writer)
                     ? writer
@@ -516,13 +573,23 @@ namespace QuantConnect.Algorithm.CSharp.Earnings
             }
 
             // A terminal ticket ends that contract's sweep clock: the next submission for the same
-            // contract freezes fresh anchors from the then-current book and surface.
+            // contract freezes fresh anchors from the then-current book and surface. A condition
+            // cancel is the exception: the contract is only temporarily off-market and resumes the
+            // same sweep walk (anchors, clock and frontier membership) after the wait.
             if (orderFilledCanceledInvalid.Contains(orderEvent.Status))
             {
-                RiskScenarioHandler.ClearSweep(orderEvent.Symbol);
+                if (conditionCancel)
+                {
+                    NoteOptionConditionCanceled(canceledTicket);
+                }
+                else
+                {
+                    RiskScenarioHandler.ClearSweep(orderEvent.Symbol);
+                }
             }
 
-            HandleSpreadBuffers(orderEvent);
+            Combos?.OnOrderEvent(orderEvent);
+            HandleSpreadBuffers(orderEvent, conditionCancel);
         }
 
         private void LogDifferenceTargetHoldingsOrderTickets()
@@ -909,15 +976,15 @@ namespace QuantConnect.Algorithm.CSharp.Earnings
             Log($"{Time} OnTargetPortfolios: {targetPfs.Length} portfolios received. IsLastTransmission: {e.ResponseTargetPortfolios.IsLastTransmission}");
             if (!targetPfs.Any())
             {
-                if (e.ResponseTargetPortfolios.IsLastTransmission && !ExecuteScheduledTargetPortfolioFetch)
+                // Mind's RebalanceMonitor trigger gate answers with an empty/no-op
+                // ResponseTargetPortfoliosPb when no trigger fired. Hold the current book untouched:
+                // no liquidation, no error, and no retry loop — simply close any in-flight
+                // transmission so the next non-empty answer starts a fresh book.
+                if (e.ResponseTargetPortfolios.IsLastTransmission)
                 {
-                    Log(
-                        $"{Time} OnTargetPortfolios: Last transmission contained zero portfolios. Scheduling retry in 5min");
-                    ExecuteScheduledTargetPortfolioFetch = true;
-                    Schedule.On(DateRules.Today, TimeRules.At(Time.TimeOfDay + TimeSpan.FromMinutes(5)),
-                        ScheduledTargetPortfolioFetch);
+                    TargetPortfoliosInTransmission[underlying] = false;
                 }
-
+                Log($"{Time} OnTargetPortfolios: {underlying} last transmission contained zero portfolios — no-op/hold; keeping current book.");
                 return;
             }
 
@@ -1687,11 +1754,14 @@ namespace QuantConnect.Algorithm.CSharp.Earnings
                     // Theta profile: Mind returns every near-optimal portfolio whose objective is
                     // at least this fraction of the best book. 0 keeps the old single-book reply.
                     PortfolioObjectiveFrac = UseThetaProfile(underlying) ? Cfg.ThetaPortfolioObjectiveFrac : 0.0,
-                    // Theta profile: the daily rebalance time (HH:MM ET). One time sets both t_sod
-                    // and t_eod (one rebalance per day, hold = one full session). Empty = server
-                    // default (THETA_T_SOD / THETA_T_EOD).
-                    ThetaRebalanceTime = UseThetaProfile(underlying) ? (Cfg.ThetaRebalanceTime ?? "") : ""
                 };
+                // Theta profile: the day's rebalance schedule (HH:MM ET list). Empty = server
+                // default (THETA_SCHEDULED_REBALANCES or ThetaConfig.scheduled_rebalances).
+                if (UseThetaProfile(underlying) && Cfg.ScheduledRebalances != null)
+                {
+                    requestTargetPortfolios.ScheduledRebalances.AddRange(Cfg.ScheduledRebalances);
+                }
+                requestTargetPortfolios.ForceBootstrap = force;
                 requestTargetPortfolios.Holdings.Add(PortfolioOptionHoldings(underlying));
                 
                 SSVIParamsDictionary surfaceParams = CurrentSurfaceParams(equity);
@@ -1788,7 +1858,6 @@ namespace QuantConnect.Algorithm.CSharp.Earnings
         private void RequestStressTestDs()
         {
             if (IsWarmingUp || !IsMyMarketOpen(symbolSubscribed)) return;
-            ExecuteScheduledTargetPortfolioFetch = false;
 
             Cfg.Ticker.DoForEach(s => RequestStressTestDs(Securities[s].Symbol));
         }
@@ -2095,14 +2164,6 @@ namespace QuantConnect.Algorithm.CSharp.Earnings
             TaskHandler.Add("RunSignals", new Task(() => RunSignals(underlying)));
         }
 
-        public void ScheduledTargetPortfolioFetch()
-        {
-            if (ExecuteScheduledTargetPortfolioFetch)
-            {
-                FetchTargetPortfolios();
-            }
-        }
-
         public bool IsPastEarningsEntryStartTime(Symbol underlying)
         {
             if (!CfgAlgo.EarningsEntryStartTime.TryGetValue(underlying.Value, out List<int> hourMin))
@@ -2119,7 +2180,6 @@ namespace QuantConnect.Algorithm.CSharp.Earnings
         private void FetchTargetPortfolios()
         {
             if (IsWarmingUp || !IsMyMarketOpen(symbolSubscribed)) return;
-            ExecuteScheduledTargetPortfolioFetch = false;
 
             Cfg.Ticker.DoForEach(s => RequestTargetPortfolios(Securities[s].Symbol, scheduled: true));
         }
@@ -2132,6 +2192,38 @@ namespace QuantConnect.Algorithm.CSharp.Earnings
             Cfg.RequestTargetPortfolioOnMinAfterOpen.TryGetValue(underlying, out List<int> mins)
                 ? mins
                 : Cfg.RequestTargetPortfolioOnMinAfterOpen[CfgDefault];
+
+        /// <summary>
+        /// Union of session-open-offset request times and (theta profile only) the configured
+        /// HH:MM ET ScheduledRebalances clock times, deduplicated and sorted. Both live and
+        /// backtest schedule the same set so Mind sees the same request cadence.
+        /// </summary>
+        private List<TimeSpan> ScheduledTargetPortfolioTimes(Symbol underlying)
+        {
+            var times = new SortedSet<TimeSpan>();
+            foreach (int m in TargetPortfolioRequestMinutes(underlying))
+            {
+                times.Add(TimeSpan.FromMinutes(9 * 60 + 30 + m));
+            }
+            if (UseThetaProfile(underlying) && Cfg.ScheduledRebalances != null)
+            {
+                foreach (string raw in Cfg.ScheduledRebalances)
+                {
+                    string s = raw?.Trim();
+                    if (string.IsNullOrEmpty(s)) continue;
+                    if (TimeSpan.TryParse(s, CultureInfo.InvariantCulture, out TimeSpan t) &&
+                        t >= TimeSpan.Zero && t < TimeSpan.FromDays(1))
+                    {
+                        times.Add(t);
+                    }
+                    else
+                    {
+                        Log($"{Time} ScheduledTargetPortfolioTimes: ignoring invalid ScheduledRebalances entry '{raw}' for {underlying}");
+                    }
+                }
+            }
+            return times.ToList();
+        }
 
         /// <summary>
         /// Sets the target-portfolio jump anchor from a response's spot (echo of the request's

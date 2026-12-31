@@ -60,6 +60,12 @@ namespace QuantConnect.Algorithm.CSharp.Core.Pricing
             public OrderDirection Direction;
             public DateTime StartTime;
             public TimeSpan Duration;
+            /// <summary>
+            /// Set when the resting order is cancelled by the IB conditional cancel band. The sweep
+            /// state (anchors, StartTime, frontier membership) is kept through the off-market wait so
+            /// the next quote resumes the walk instead of re-anchoring at the touch (ratio 0).
+            /// </summary>
+            public DateTime ConditionCanceledAt;
             public double IvStart;       // frozen: IV(favourable(near touch, surface price)) at start
             public decimal PriceStart;   // NPV(IvStart), the price at ratio 0
             public double UtilityStart;  // USD utility of trading at PriceStart
@@ -81,6 +87,7 @@ namespace QuantConnect.Algorithm.CSharp.Core.Pricing
             public DateTime LastFrontierStart;
             public double LastF0Usd;
             public double LastPaceUsdPerSec;
+            public double LastFrontierTauSeconds;   // "exp" profile: frontier time constant (0 = linear)
             public double LastRefUtilityUsd;
             public double LastFloorUsd;
             public double LastFrontierAtEntryUsd;
@@ -91,7 +98,7 @@ namespace QuantConnect.Algorithm.CSharp.Core.Pricing
             public long FrontierId;
 
             // Curve memo: price/target are functions of (ivNow, ivTarget) and the frozen anchor vega.
-            // Recomputing them every second for a 30-minute linear walk is pure waste; the ratio that
+            // Recomputing them every second for a multi-minute sweep walk is pure waste; the ratio that
             // actually drives the quote is time-based and stays live. 0 disables the memo.
             public DateTime LastCurveTime;
             public decimal LastCurvePrice;
@@ -102,8 +109,11 @@ namespace QuantConnect.Algorithm.CSharp.Core.Pricing
 
         /// <summary>
         /// Shared USD sweep frontier for one (underlying, direction). F(t) starts at the highest
-        /// anchor utility of the initial batch and declines at the scheduled USD pace of a reference
-        /// contract. Existing orders track F(t); a late entrant with a higher remaining utility uses
+        /// anchor utility of the initial batch and declines along the configured sweep profile:
+        /// "linear" = the scheduled USD pace of a reference contract; "exp" = an exponential front
+        /// (speed starts near ln(1/rho) x the linear pace and relaxes with tau = Duration/ln(1/rho))
+        /// over a small linear tail, so (1-rho) of the walk range is covered by the Duration and the
+        /// frontier never freezes. Existing orders track F(t); a late entrant with a higher remaining utility uses
         /// proportional catch-up (time constant <see cref="FoundationsConfig.SweepCatchUpTauSeconds"/>)
         /// instead of resetting the frontier or jumping the spread. Removed when no live option
         /// tickets remain for the underlying/direction so a fresh batch starts a fresh frontier.
@@ -117,6 +127,9 @@ namespace QuantConnect.Algorithm.CSharp.Core.Pricing
             public double F0Usd;
             public double FloorUsd;
             public double PaceUsdPerSec;
+            public double TauSeconds;            // "exp": F relaxes as e^(-t/tau)
+            public double ExpFrontUsd;           // "exp": USD decline the exponential front carries
+            public double TailPaceUsdPerSec;     // "exp": linear tail pace (USD/s) after the front
             public bool PaceSet;
             public double ReferenceUtilityUsd;
             public DateTime LastAccessTime;
@@ -133,28 +146,6 @@ namespace QuantConnect.Algorithm.CSharp.Core.Pricing
         // Two throttles for the sweep's diagnostics: one line per contract per minute saying WHY a
         // sweep IV is missing, and one reprice pass per equity per minute (the gate runs on every
         // slice; a pass only pays one GetQuote per lagging ticket instead of a full RunSignals pass).
-        // Vega-linear sweep pricing trial: how often the approximation runs, how often it asks for a
-        // limit update, and how often the exact NPV agreed (TP) or not (FP). Logged every 15 minutes by
-        // the risk schedule so the ratio can be judged on real flow before the exact NPV is dropped.
-        internal long SweepVegaRuns, SweepVegaSuggested, SweepVegaTruePositive, SweepVegaFalsePositive;
-        private long _sweepVegaRunsLast, _sweepVegaSuggestedLast, _sweepVegaTpLast, _sweepVegaFpLast;
-
-        internal string LogSweepVegaStats()
-        {
-            long runs = SweepVegaRuns - _sweepVegaRunsLast;
-            long suggested = SweepVegaSuggested - _sweepVegaSuggestedLast;
-            long tp = SweepVegaTruePositive - _sweepVegaTpLast;
-            long fp = SweepVegaFalsePositive - _sweepVegaFpLast;
-            _sweepVegaRunsLast = SweepVegaRuns;
-            _sweepVegaSuggestedLast = SweepVegaSuggested;
-            _sweepVegaTpLast = SweepVegaTruePositive;
-            _sweepVegaFpLast = SweepVegaFalsePositive;
-            if (runs == 0) return "sweep vega: no runs in this interval";
-            double precision = suggested > 0 ? (double)tp / suggested : double.NaN;
-            return $"sweep vega: runs=#{runs} ({SweepVegaRuns}) suggested=#{suggested} ({SweepVegaSuggested}) " +
-                   $"TP=#{tp} ({SweepVegaTruePositive}) FP=#{fp} ({SweepVegaFalsePositive}) precision={(double.IsNaN(precision) ? "n/a" : precision.ToString("P1"))}";
-        }
-
         private readonly Dictionary<(Symbol, OrderDirection), DateTime> _lastSweepNullReasonLog = new();
         private readonly Dictionary<Equity, DateTime> _lastSweepRefresh = new();
         private static readonly TimeSpan SweepLogThrottle = TimeSpan.FromMinutes(1);
@@ -268,7 +259,7 @@ namespace QuantConnect.Algorithm.CSharp.Core.Pricing
                 clock = $"clock={(_algo.Time - state.StartTime).ToString(@"hh\:mm\:ss")}/{state.Duration} start={state.StartTime:HH:mm:ss} live={LiveTicket(option.Symbol) != null}";
                 frontier = $" uUsd={state.UtilityStart:0.00} rangeUsd={state.LastRangeUsd:0.00} depthUsd={state.LastDepthUsd:0.00} " +
                            $"remainingUsd={state.LastRemainingUsd:0.00} frontierUsd={state.LastFrontierUsd:0.00} " +
-                           $"catchUpUsdPerSec={state.LastCatchUpUsdPerSec:0.000} mode={state.LastMode} " +
+                           $"sweepTauSec={state.LastFrontierTauSeconds:0.0} catchUpUsdPerSec={state.LastCatchUpUsdPerSec:0.000} mode={state.LastMode} " +
                            $"frontierId={state.LastFrontierId} frontierStart={state.LastFrontierStart:HH:mm:ss} " +
                            $"frontierAgeSec={(state.LastFrontierStart == default ? 0 : (_algo.Time - state.LastFrontierStart).TotalSeconds):0.0} " +
                            $"f0Usd={state.LastF0Usd:0.00} paceUsdPerSec={state.LastPaceUsdPerSec:0.000000} " +
@@ -307,6 +298,88 @@ namespace QuantConnect.Algorithm.CSharp.Core.Pricing
             if (modes == null) return "npv";
             if (modes.TryGetValue(Underlying(underlying).Value, out string mode)) return mode;
             return modes.TryGetValue(CfgDefault, out mode) ? mode : "npv";
+        }
+
+        /// <summary>Configured sweep frontier profile for this underlying ("linear" when unset).</summary>
+        private string SweepProfileFor(Symbol symbol)
+        {
+            Dictionary<string, string> profiles = _algo.Cfg.SweepProfile;
+            if (profiles == null) return "linear";
+            if (profiles.TryGetValue(Underlying(symbol).Value, out string profile)) return profile;
+            return profiles.TryGetValue(CfgDefault, out profile) ? profile : "linear";
+        }
+
+        private bool SweepProfileIsExp(Symbol symbol) =>
+            string.Equals(SweepProfileFor(symbol), "exp", StringComparison.OrdinalIgnoreCase);
+
+        /// <summary>
+        /// Exponential-profile constants for a reference contract's walk range: tau = Duration / ln(1/rho);
+        /// the exp phase carries (1 - rho - tail) / (1 - rho) of the range and the linear tail settles at
+        /// tail x the historical pace. The tail is load-bearing: a pure exp-to-floor decay freezes
+        /// completion when the floor sits far below the utility scale (live SweepMinUtilityUsd is -1e9,
+        /// so a floor-anchored decay would consume the whole range almost instantly), and late batch
+        /// legs only finish if the frontier keeps drifting. F(t) = F0 - front*(1 - e^(-t/tau)) - tailPace*t
+        /// covers (1-rho) of the walk range in Duration and never stalls.
+        /// </summary>
+        private (double TauSeconds, double FrontUsd, double TailUsdPerSec) SweepExpConstants(TimeSpan duration, double rangeUsd)
+        {
+            if (duration <= TimeSpan.Zero || !(rangeUsd > 0)) return (0.0, 0.0, 0.0);
+            double rho = Math.Clamp(_algo.Cfg.SweepProfileRho, 0.001, 0.5);
+            double tail = Math.Clamp(_algo.Cfg.SweepProfileTailRate, 0.005, 1.0);
+            double seconds = duration.TotalSeconds;
+            double tauSeconds = seconds / Math.Log(1.0 / rho);
+            double frontUsd = Math.Max(0.0, rangeUsd * (1.0 - rho - tail) / (1.0 - rho));
+            double tailUsdPerSec = rangeUsd * tail / seconds;
+            return (tauSeconds, frontUsd, tailUsdPerSec);
+        }
+
+        private void SetSweepExpConstants(SweepFrontierState group, TimeSpan duration, double rangeUsd)
+        {
+            (double tauSeconds, double frontUsd, double tailUsdPerSec) = SweepExpConstants(duration, rangeUsd);
+            group.TauSeconds = tauSeconds;
+            group.ExpFrontUsd = frontUsd;
+            group.TailPaceUsdPerSec = tailUsdPerSec;
+        }
+
+        /// <summary>
+        /// Frontier value at an elapsed time. Linear: F0 - pace*elapsed. Exponential: the exp front plus
+        /// the linear tail, both in USD of decline, clamped at the floor. Falls back to the linear form
+        /// when the exp profile is not configured or has no constants (missing Duration/range).
+        /// </summary>
+        private double FrontierUsdAt(Symbol symbol, SweepFrontierState group, double elapsed)
+        {
+            if (SweepProfileIsExp(symbol) && group.TauSeconds > 1e-9)
+            {
+                double declineUsd = group.ExpFrontUsd * (1.0 - Math.Exp(-elapsed / group.TauSeconds))
+                                    + group.TailPaceUsdPerSec * elapsed;
+                return Math.Max(group.FloorUsd, group.F0Usd - declineUsd);
+            }
+            return Math.Max(group.FloorUsd, group.F0Usd - group.PaceUsdPerSec * elapsed);
+        }
+
+        /// <summary>
+        /// Time (seconds since the frontier started) at which the exp-fronted frontier crosses marginal
+        /// utility u. The decline is strictly increasing in t and the linear tail alone brackets the root
+        /// at (F0 - u) / tailPace, so a bounded bisection converges.
+        /// </summary>
+        private static double ExpActivationElapsed(SweepFrontierState group, double u)
+        {
+            double sigmaUsd = group.F0Usd - u;
+            if (sigmaUsd <= 0.0) return 0.0;
+            if (!(group.TailPaceUsdPerSec > 0.0) || !(group.TauSeconds > 0.0))
+            {
+                return double.PositiveInfinity;   // no decline at all: never activates
+            }
+            double lo = 0.0;
+            double hi = Math.Min(sigmaUsd / group.TailPaceUsdPerSec, 1e9);
+            for (int i = 0; i < 64; i++)
+            {
+                double mid = 0.5 * (lo + hi);
+                double declineUsd = group.ExpFrontUsd * (1.0 - Math.Exp(-mid / group.TauSeconds))
+                                    + group.TailPaceUsdPerSec * mid;
+                if (declineUsd >= sigmaUsd) hi = mid; else lo = mid;
+            }
+            return hi;
         }
 
         private (decimal Price, decimal EntryPrice, decimal TargetPrice, double Ratio, double TargetIv)? ComputeSweepCurve(Option option, OrderDirection direction)
@@ -370,9 +443,10 @@ namespace QuantConnect.Algorithm.CSharp.Core.Pricing
                     state.LastFrontierStart = degenerateFrontier.StartTime;
                     state.LastF0Usd = degenerateFrontier.F0Usd;
                     state.LastPaceUsdPerSec = degenerateFrontier.PaceUsdPerSec;
+                    state.LastFrontierTauSeconds = degenerateFrontier.TauSeconds;
                     state.LastRefUtilityUsd = degenerateFrontier.ReferenceUtilityUsd;
                     state.LastFloorUsd = degenerateFrontier.FloorUsd;
-                    state.LastFrontierUsd = Math.Max(degenerateFrontier.FloorUsd, degenerateFrontier.F0Usd - degenerateFrontier.PaceUsdPerSec * degenerateElapsed);
+                    state.LastFrontierUsd = FrontierUsdAt(option.Symbol, degenerateFrontier, degenerateElapsed);
                     state.LastCatchUpUsdPerSec = 0;
                     state.LastFrontierAtEntryUsd = state.LastFrontierUsd;
                     state.LastGapUsd = 0;
@@ -386,7 +460,7 @@ namespace QuantConnect.Algorithm.CSharp.Core.Pricing
                     _algo.Log($"{_algo.Time} RiskScenarioHandler.SweepMode(): {option.Symbol.Value} {state.Direction} mode=degenerate " +
                               $"start={state.StartTime:HH:mm:ss} frontierId={state.LastFrontierId} frontierStart={state.LastFrontierStart:HH:mm:ss} " +
                               $"uUsd={state.UtilityStart:0.00} ratio=0.000 frontierUsd={state.LastFrontierUsd:0.00} f0Usd={state.LastF0Usd:0.00} " +
-                              $"paceUsdPerSec={state.LastPaceUsdPerSec:0.000000} refUsd={state.LastRefUtilityUsd:0.00} floorUsd={state.LastFloorUsd:0.00}");
+                              $"paceUsdPerSec={state.LastPaceUsdPerSec:0.000000} sweepTauSec={state.LastFrontierTauSeconds:0.0} refUsd={state.LastRefUtilityUsd:0.00} floorUsd={state.LastFloorUsd:0.00}");
                 }
             }
 
@@ -420,8 +494,6 @@ namespace QuantConnect.Algorithm.CSharp.Core.Pricing
             {
                 // Vega-linear walk: the sweep moves IV, and price moves ~vega per vol point. The anchor
                 // vega is frozen with the anchor, so a whole curve costs ONE greek instead of two NPVs.
-                // In shadow mode the exact NPV is still run whenever the approximation would ask for a
-                // limit update, which is what makes TP/FP measurable before the exact solve is dropped.
                 double vegaAnchor = OptionContractWrap.E(_algo, option, _algo.Time.Date).Vega(state.IvStart);
                 if (!double.IsFinite(vegaAnchor) || vegaAnchor <= 0)
                 {
@@ -430,31 +502,8 @@ namespace QuantConnect.Algorithm.CSharp.Core.Pricing
                 }
                 else
                 {
-                    SweepVegaRuns++;
                     price = state.PriceStart + (decimal)(vegaAnchor * (ivNow - state.IvStart));
                     targetPrice = degenerate ? state.PriceStart : state.PriceStart + (decimal)(vegaAnchor * (ivTarget - state.IvStart));
-
-                    if (string.Equals(sweepPriceMode, "vega-shadow", StringComparison.OrdinalIgnoreCase))
-                    {
-                        OrderTicket? ticket = LiveTicket(option.Symbol);
-                        decimal ticketPrice = ticket?.Get(OrderField.LimitPrice) ?? 0m;
-                        decimal tickSize = _algo.TickSize(option.Symbol);
-                        if (ticketPrice > 0 && Math.Abs(price - ticketPrice) >= tickSize)
-                        {
-                            SweepVegaSuggested++;
-                            decimal exact = Npv(ivNow, option);
-                            if (exact > 0 && Math.Abs(exact - ticketPrice) >= tickSize)
-                            {
-                                SweepVegaTruePositive++;
-                            }
-                            else
-                            {
-                                SweepVegaFalsePositive++;
-                            }
-                            // The decision still uses the exact price while we are only measuring.
-                            if (exact > 0) price = exact;
-                        }
-                    }
                 }
             }
             if (price <= 0 || targetPrice <= 0)
@@ -477,9 +526,12 @@ namespace QuantConnect.Algorithm.CSharp.Core.Pricing
         ///
         /// Each order has anchor marginal utility u_i (USD per contract) and linear full-range cost
         /// c_i = 100 * vega * |ivTarget - ivStart|. A batch has one frontier F(t) in USD: F(0) is
-        /// the highest anchor utility in the initial batch, and F declines at a scheduled USD pace
-        /// (c_ref / duration_ref) until the configured floor. An order's remaining utility is
-        /// R_i = u_i - d_i, where d_i is its USD sweep depth; its sweep ratio is r_i = d_i / c_i.
+        /// the highest anchor utility in the initial batch, and F declines along the configured sweep
+        /// profile until the configured floor - "linear": a constant USD pace (c_ref / duration_ref);
+        /// "exp": an exponential front that covers (1-rho) of the reference walk range in the
+        /// schedule Duration (tau = Duration/ln(1/rho)) plus a small linear tail so the frontier
+        /// never freezes. An order's remaining utility is R_i = u_i - d_i, where d_i is its USD
+        /// sweep depth; its sweep ratio is r_i = d_i / c_i.
         ///
         ///   * waiting order (u_i below the frontier): rests at anchor until F crosses its u_i,
         ///     then follows F exactly (R_i = F, r_i = 0 at activation);
@@ -509,6 +561,7 @@ namespace QuantConnect.Algorithm.CSharp.Core.Pricing
             state.LastFrontierStart = default;
             state.LastF0Usd = 0;
             state.LastPaceUsdPerSec = 0;
+            state.LastFrontierTauSeconds = 0;
             state.LastRefUtilityUsd = 0;
             state.LastFloorUsd = 0;
             state.LastFrontierAtEntryUsd = 0;
@@ -535,6 +588,7 @@ namespace QuantConnect.Algorithm.CSharp.Core.Pricing
             }
 
             Symbol underlying = Underlying(option.Symbol);
+            bool expProfile = SweepProfileIsExp(option.Symbol);
             SweepFrontierState group = GetOrRegisterFrontier(underlying, state.Direction, state);
 
             double ratio;
@@ -562,6 +616,7 @@ namespace QuantConnect.Algorithm.CSharp.Core.Pricing
                 if (!group.PaceSet && state.Duration > TimeSpan.Zero)
                 {
                     group.PaceUsdPerSec = rangeUsd / state.Duration.TotalSeconds;
+                    SetSweepExpConstants(group, state.Duration, rangeUsd);
                     group.PaceSet = true;
                     group.ReferenceUtilityUsd = state.UtilityStart;
                     pacePicked = true;
@@ -574,6 +629,7 @@ namespace QuantConnect.Algorithm.CSharp.Core.Pricing
                     double oldPace = group.PaceUsdPerSec;
                     double oldRef = group.ReferenceUtilityUsd;
                     group.PaceUsdPerSec = rangeUsd / state.Duration.TotalSeconds;
+                    SetSweepExpConstants(group, state.Duration, rangeUsd);
                     group.ReferenceUtilityUsd = state.UtilityStart;
                     paceUpdated = true;
                     paceReason = $"ref-update(oldRefUsd={oldRef:0.0000},oldPaceUsdPerSec={oldPace:0.000000})";
@@ -593,10 +649,10 @@ namespace QuantConnect.Algorithm.CSharp.Core.Pricing
                 }
 
                 double elapsed = Math.Max(0.0, (_algo.Time - group.StartTime).TotalSeconds);
-                frontierUsd = Math.Max(group.FloorUsd, group.F0Usd - group.PaceUsdPerSec * elapsed);
+                frontierUsd = FrontierUsdAt(option.Symbol, group, elapsed);
 
                 double entryElapsed = Math.Max(0.0, (state.StartTime - group.StartTime).TotalSeconds);
-                frontierAtEntry = Math.Max(group.FloorUsd, group.F0Usd - group.PaceUsdPerSec * entryElapsed);
+                frontierAtEntry = FrontierUsdAt(option.Symbol, group, entryElapsed);
 
                 double tau = _algo.Cfg.SweepCatchUpTauSeconds;
                 double kappa = tau > 1e-9 ? 1.0 / tau : 0.0;
@@ -610,9 +666,14 @@ namespace QuantConnect.Algorithm.CSharp.Core.Pricing
                     // Below the current frontier: wait at anchor until F descends to u, then
                     // follow F exactly (no catch-up needed). Negative/floor-blocked utilities
                     // never activate.
-                    if (group.PaceUsdPerSec > 1e-12 && u > group.FloorUsd)
+                    bool profileReady = expProfile
+                        ? group.TauSeconds > 1e-9 && group.TailPaceUsdPerSec > 0.0
+                        : group.PaceUsdPerSec > 1e-12;
+                    if (profileReady && u > group.FloorUsd)
                     {
-                        activationElapsed = (group.F0Usd - u) / group.PaceUsdPerSec;
+                        activationElapsed = expProfile
+                            ? ExpActivationElapsed(group, u)
+                            : (group.F0Usd - u) / group.PaceUsdPerSec;
                         if (elapsed >= activationElapsed - 1e-9)
                         {
                             depthUsd = Math.Max(0.0, u - frontierUsd);
@@ -676,6 +737,7 @@ namespace QuantConnect.Algorithm.CSharp.Core.Pricing
             state.LastFrontierStart = group.StartTime;
             state.LastF0Usd = group.F0Usd;
             state.LastPaceUsdPerSec = group.PaceUsdPerSec;
+            state.LastFrontierTauSeconds = group.TauSeconds;
             state.LastRefUtilityUsd = group.ReferenceUtilityUsd;
             state.LastFloorUsd = group.FloorUsd;
             state.LastFrontierAtEntryUsd = frontierAtEntry;
@@ -692,7 +754,7 @@ namespace QuantConnect.Algorithm.CSharp.Core.Pricing
                           $"uUsd={u:0.00} rangeUsd={rangeUsd:0.00} depthUsd={depthUsd:0.00} remainingUsd={remainingUsd:0.00} ratio={ratio:0.000} " +
                           $"frontierUsd={frontierUsd:0.00} entryFUsd={frontierAtEntry:0.00} gapUsd={state.LastGapUsd:0.00} gap0Usd={state.LastGap0Usd:0.00} " +
                           $"catchUpUsdPerSec={catchUpRate:0.000} tauSec={state.LastTauSeconds:0.0} activationSec={activationElapsed:0.0} " +
-                          $"f0Usd={group.F0Usd:0.00} paceUsdPerSec={group.PaceUsdPerSec:0.000000} refUsd={group.ReferenceUtilityUsd:0.00} floorUsd={group.FloorUsd:0.00}");
+                          $"f0Usd={group.F0Usd:0.00} paceUsdPerSec={group.PaceUsdPerSec:0.000000} sweepTauSec={group.TauSeconds:0.0} refUsd={group.ReferenceUtilityUsd:0.00} floorUsd={group.FloorUsd:0.00}");
             }
             return ratio;
         }
@@ -704,13 +766,43 @@ namespace QuantConnect.Algorithm.CSharp.Core.Pricing
         /// </summary>
         private static string FrontierState(SweepFrontierState group) =>
             $"id={group.Id} {group.Underlying.Value} direction={group.Direction} start={group.StartTime:HH:mm:ss} " +
-            $"F0Usd={group.F0Usd:0.0000} floorUsd={group.FloorUsd:0.0000} paceUsdPerSec={group.PaceUsdPerSec:0.000000} " +
+            $"F0Usd={group.F0Usd:0.0000} floorUsd={group.FloorUsd:0.0000} paceUsdPerSec={group.PaceUsdPerSec:0.000000} sweepTauSec={group.TauSeconds:0.0} " +
             $"refUsd={group.ReferenceUtilityUsd:0.0000} paceSet={group.PaceSet}";
 
         private void LogFrontier(string evt, SweepFrontierState group, string extra = "")
         {
             _algo.Log($"{_algo.Time} RiskScenarioHandler.SweepFrontier{evt}(): {FrontierState(group)}" +
                       (string.IsNullOrEmpty(extra) ? "" : $" {extra}"));
+        }
+
+        private static readonly TimeSpan ConditionCancelPreserveGrace = TimeSpan.FromMinutes(10);
+
+        /// <summary>
+        /// True while a condition-cancelled contract's sweep state is still valid for resumption.
+        /// The state survives the off-market wait plus a grace window covering the next signal pass;
+        /// a state from a previous session is never resumed.
+        /// </summary>
+        private bool IsSweepParked(SweepState state)
+        {
+            if (state == null || state.ConditionCanceledAt == default) return false;
+            if (state.StartTime.Date != _algo.Time.Date) return false;
+            double wait = Math.Max(0.0, _algo.Cfg.OptionCancelBandWaitSeconds);
+            return (_algo.Time - state.ConditionCanceledAt) <= TimeSpan.FromSeconds(wait) + ConditionCancelPreserveGrace;
+        }
+
+        /// <summary>
+        /// Marks the contract's sweep state as parked after a condition cancel. The ticket is gone,
+        /// but the anchors, clock and frontier membership stay until the contract resumes quoting.
+        /// </summary>
+        internal void NoteConditionCancel(Symbol symbol, OrderDirection direction)
+        {
+            if (_sweeps.TryGetValue((symbol, direction), out SweepState state))
+            {
+                state.ConditionCanceledAt = _algo.Time;
+                double elapsedSec = Math.Max(0.0, (_algo.Time - state.StartTime).TotalSeconds);
+                _algo.Log($"{_algo.Time} RiskScenarioHandler.NoteConditionCancel(): {symbol.Value} {direction} sweep preserved " +
+                          $"(started {state.StartTime:HH:mm:ss}, elapsedSec={elapsedSec:0.0}, frontierId={state.FrontierId}).");
+            }
         }
 
         private SweepFrontierState GetOrRegisterFrontier(Symbol underlying, OrderDirection direction, SweepState state)
@@ -768,7 +860,7 @@ namespace QuantConnect.Algorithm.CSharp.Core.Pricing
                 bool anyLive = _sweeps.Any(kv =>
                     kv.Key.Direction == direction
                     && Underlying(kv.Key.Symbol) == underlying
-                    && LiveTicket(kv.Key.Symbol) != null);
+                    && (LiveTicket(kv.Key.Symbol) != null || IsSweepParked(kv.Value)));
                 if (!anyLive)
                 {
                     if (_sweepFrontiers.TryRemove((underlying, direction), out SweepFrontierState removed))
@@ -805,6 +897,10 @@ namespace QuantConnect.Algorithm.CSharp.Core.Pricing
                 // spread on the first tick (NOW 270521C00180000, 12:33:24, entry 1.24 -> 1.91). Drop the
                 // state instead: the anchors are stale too, so recreate them from the live touch below.
                 if (LiveTicket(key.Symbol) != null)
+                {
+                    return existing;
+                }
+                if (IsSweepParked(existing))
                 {
                     return existing;
                 }
@@ -873,15 +969,15 @@ namespace QuantConnect.Algorithm.CSharp.Core.Pricing
             {
                 membership = startTime == frontier.StartTime ? "initial-batch" : "late-entrant";
                 frontierAgeSec = Math.Max(0.0, (startTime - frontier.StartTime).TotalSeconds);
-                double frontierAtEntry = Math.Max(frontier.FloorUsd, frontier.F0Usd - frontier.PaceUsdPerSec * frontierAgeSec);
+                double frontierAtEntry = FrontierUsdAt(option.Symbol, frontier, frontierAgeSec);
                 frontierAtFloor = frontierAtEntry <= frontier.FloorUsd + 1e-9;
                 frontierInfo = $"frontierId={frontier.Id} frontierStart={frontier.StartTime:HH:mm:ss} frontierAgeSec={frontierAgeSec:0.0} " +
                                $"frontierF0Usd={frontier.F0Usd:0.0000} frontierFloorUsd={frontier.FloorUsd:0.0000} " +
-                               $"frontierPaceUsdPerSec={frontier.PaceUsdPerSec:0.000000} frontierRefUsd={frontier.ReferenceUtilityUsd:0.0000} " +
+                               $"frontierPaceUsdPerSec={frontier.PaceUsdPerSec:0.000000} frontierTauSec={frontier.TauSeconds:0.0} frontierRefUsd={frontier.ReferenceUtilityUsd:0.0000} " +
                                $"frontierPaceSet={frontier.PaceSet} frontierAtEntryUsd={frontierAtEntry:0.0000} frontierAtFloor={frontierAtFloor} membership={membership}";
             }
 
-            _algo.Log($"{_algo.Time} RiskScenarioHandler.GetOrCreateSweep(): {option.Symbol.Value} {direction} startIv={ivStart:0.000} startPrice={startPrice:0.0000} surface={surfacePrice:0.0000} nearTouch={nearTouch:0.0000} utilityStartUsd={state.UtilityStart:0.00} duration={state.Duration} {frontierInfo}.");
+            _algo.Log($"{_algo.Time} RiskScenarioHandler.GetOrCreateSweep(): {option.Symbol.Value} {direction} startIv={ivStart:0.000} startPrice={startPrice:0.0000} surface={surfacePrice:0.0000} nearTouch={nearTouch:0.0000} utilityStartUsd={state.UtilityStart:0.00} duration={state.Duration} profile={SweepProfileFor(option.Symbol)} {frontierInfo}.");
             if (membership == "late-entrant" && frontierAtFloor && state.UtilityStart > frontier.FloorUsd)
             {
                 _algo.Log($"{_algo.Time} RiskScenarioHandler.SweepFrontierStale(): {option.Symbol.Value} {direction} joins frontierId={frontier.Id} start={frontier.StartTime:HH:mm:ss} atFloor=true " +
@@ -1212,7 +1308,17 @@ namespace QuantConnect.Algorithm.CSharp.Core.Pricing
             if (option == null) return;
 
             OrderDirection direction = Num2Direction(ticket.Quantity);
-            if (_sweeps.ContainsKey((ticket.Symbol, direction))) return;
+            if (_sweeps.TryGetValue((ticket.Symbol, direction), out SweepState existing))
+            {
+                if (existing.ConditionCanceledAt != default)
+                {
+                    double elapsedSec = Math.Max(0.0, (_algo.Time - existing.StartTime).TotalSeconds);
+                    existing.ConditionCanceledAt = default;
+                    _algo.Log($"{_algo.Time} RiskScenarioHandler.NoteOptionTicket(): {ticket.Symbol.Value} {direction} sweep resumed after condition cancel " +
+                              $"(started {existing.StartTime:HH:mm:ss}, elapsedSec={elapsedSec:0.0}, frontierId={existing.FrontierId}).");
+                }
+                return;
+            }
 
             decimal nearTouch = NearTouch(option, direction);
             decimal? surfacePrice = SurfacePrice(option);

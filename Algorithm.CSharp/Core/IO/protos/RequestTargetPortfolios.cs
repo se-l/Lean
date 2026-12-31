@@ -45,7 +45,7 @@ namespace QuantConnect.Algorithm.CSharp.Core.IO {
             "ARoqCghJdnNFbnRyeRILCgNrZXkYASABKAkSDQoFdmFsdWUYAiABKAE6AjgB",
             "GjYKFE1hcmdpbmFsVXRpbGl0eUVudHJ5EgsKA2tleRgBIAEoCRINCgV2YWx1",
             "ZRgCIAEoAToCOAEaOQoXUG9ydGZvbGlvVXRpbGl0aWVzRW50cnkSCwoDa2V5",
-            "GAEgASgJEg0KBXZhbHVlGAIgASgBOgI4ASKDBwoZUmVxdWVzdFRhcmdldFBv",
+            "GAEgASgJEg0KBXZhbHVlGAIgASgBOgI4ASKcBwoZUmVxdWVzdFRhcmdldFBv",
             "cnRmb2xpb3NQYhIKCgJ0cxgBIAEoCRISCgp1bmRlcmx5aW5nGAIgASgJEmAK",
             "CGhvbGRpbmdzGAMgAygLMk4uUXVhbnRDb25uZWN0LkFsZ29yaXRobS5DU2hh",
             "cnAuQ29yZS5JTy5SZXF1ZXN0VGFyZ2V0UG9ydGZvbGlvc1BiLkhvbGRpbmdz",
@@ -62,25 +62,26 @@ namespace QuantConnect.Algorithm.CSharp.Core.IO {
             "EhcKD2dhcF93aW5kb3dfZGF5cxgOIAEoBRIUCgxuX3BvcnRmb2xpb3MYDyAB",
             "KAUSVQoSc3RyZXNzX3Rlc3RfbWV0aG9kGBAgASgOMjkuUXVhbnRDb25uZWN0",
             "LkFsZ29yaXRobS5DU2hhcnAuQ29yZS5JTy5TdHJlc3NUZXN0TWV0aG9kUGIS",
-            "IAoYcG9ydGZvbGlvX29iamVjdGl2ZV9mcmFjGBEgASgBEhwKFHRoZXRhX3Jl",
-            "YmFsYW5jZV90aW1lGBIgASgJGmEKDUhvbGRpbmdzRW50cnkSCwoDa2V5GAEg",
-            "ASgJEj8KBXZhbHVlGAIgASgLMjAuUXVhbnRDb25uZWN0LkFsZ29yaXRobS5D",
-            "U2hhcnAuQ29yZS5JTy5Ib2xkaW5nUGI6AjgBIusCChpSZXNwb25zZVRhcmdl",
-            "dFBvcnRmb2xpb3NQYhIKCgJ0cxgBIAEoCRISCgp1bmRlcmx5aW5nGAIgASgJ",
-            "ElMKEXRhcmdldF9wb3J0Zm9saW9zGAMgAygLMjguUXVhbnRDb25uZWN0LkFs",
-            "Z29yaXRobS5DU2hhcnAuQ29yZS5JTy5UYXJnZXRQb3J0Zm9saW9QYhIcChRp",
-            "c19sYXN0X3RyYW5zbWlzc2lvbhgEIAEoCBISCgplbGFwc2VkX21zGAUgASgN",
-            "EkEKB3Byb2ZpbGUYBiABKA4yMC5RdWFudENvbm5lY3QuQWxnb3JpdGhtLkNT",
-            "aGFycC5Db3JlLklPLlByb2ZpbGVQYhJVChJzdHJlc3NfdGVzdF9tZXRob2QY",
-            "ByABKA4yOS5RdWFudENvbm5lY3QuQWxnb3JpdGhtLkNTaGFycC5Db3JlLklP",
-            "LlN0cmVzc1Rlc3RNZXRob2RQYhIMCgRzcG90GAggASgBKjAKCVByb2ZpbGVQ",
-            "YhIQCgxWRUdBX0NBUFRVUkUQABIRCg1USEVUQV9DQVBUVVJFEAFCKKoCJVF1",
-            "YW50Q29ubmVjdC5BbGdvcml0aG0uQ1NoYXJwLkNvcmUuSU9iBnByb3RvMw=="));
+            "IAoYcG9ydGZvbGlvX29iamVjdGl2ZV9mcmFjGBEgASgBEhwKFHNjaGVkdWxl",
+            "ZF9yZWJhbGFuY2VzGBIgAygJEhcKD2ZvcmNlX2Jvb3RzdHJhcBgTIAEoCBph",
+            "Cg1Ib2xkaW5nc0VudHJ5EgsKA2tleRgBIAEoCRI/CgV2YWx1ZRgCIAEoCzIw",
+            "LlF1YW50Q29ubmVjdC5BbGdvcml0aG0uQ1NoYXJwLkNvcmUuSU8uSG9sZGlu",
+            "Z1BiOgI4ASLrAgoaUmVzcG9uc2VUYXJnZXRQb3J0Zm9saW9zUGISCgoCdHMY",
+            "ASABKAkSEgoKdW5kZXJseWluZxgCIAEoCRJTChF0YXJnZXRfcG9ydGZvbGlv",
+            "cxgDIAMoCzI4LlF1YW50Q29ubmVjdC5BbGdvcml0aG0uQ1NoYXJwLkNvcmUu",
+            "SU8uVGFyZ2V0UG9ydGZvbGlvUGISHAoUaXNfbGFzdF90cmFuc21pc3Npb24Y",
+            "BCABKAgSEgoKZWxhcHNlZF9tcxgFIAEoDRJBCgdwcm9maWxlGAYgASgOMjAu",
+            "UXVhbnRDb25uZWN0LkFsZ29yaXRobS5DU2hhcnAuQ29yZS5JTy5Qcm9maWxl",
+            "UGISVQoSc3RyZXNzX3Rlc3RfbWV0aG9kGAcgASgOMjkuUXVhbnRDb25uZWN0",
+            "LkFsZ29yaXRobS5DU2hhcnAuQ29yZS5JTy5TdHJlc3NUZXN0TWV0aG9kUGIS",
+            "DAoEc3BvdBgIIAEoASowCglQcm9maWxlUGISEAoMVkVHQV9DQVBUVVJFEAAS",
+            "EQoNVEhFVEFfQ0FQVFVSRRABQiiqAiVRdWFudENvbm5lY3QuQWxnb3JpdGht",
+            "LkNTaGFycC5Db3JlLklPYgZwcm90bzM="));
       descriptor = pbr::FileDescriptor.FromGeneratedCode(descriptorData,
           new pbr::FileDescriptor[] { global::QuantConnect.Algorithm.CSharp.Core.IO.CommonReflection.Descriptor, global::QuantConnect.Algorithm.CSharp.Core.IO.StressTestDsReflection.Descriptor, global::QuantConnect.Algorithm.CSharp.Core.IO.RequestSSVICalibrationReflection.Descriptor, },
           new pbr::GeneratedClrTypeInfo(new[] {typeof(global::QuantConnect.Algorithm.CSharp.Core.IO.ProfilePb), }, null, new pbr::GeneratedClrTypeInfo[] {
             new pbr::GeneratedClrTypeInfo(typeof(global::QuantConnect.Algorithm.CSharp.Core.IO.TargetPortfolioPb), global::QuantConnect.Algorithm.CSharp.Core.IO.TargetPortfolioPb.Parser, new[]{ "Underlying", "Holdings", "Objective", "Ivs", "ResultStressTestDs", "MarginalUtility", "Equity", "TotalUtility", "PortfolioUtilities" }, null, null, null, new pbr::GeneratedClrTypeInfo[] { null, null, null, null, }),
-            new pbr::GeneratedClrTypeInfo(typeof(global::QuantConnect.Algorithm.CSharp.Core.IO.RequestTargetPortfoliosPb), global::QuantConnect.Algorithm.CSharp.Core.IO.RequestTargetPortfoliosPb.Parser, new[]{ "Ts", "Underlying", "Holdings", "MarketDataSnaps", "NContracts", "Params", "ScopedSymbols", "AlgoMode", "Profile", "ThetaMarginBudget", "ThetaMarginScan", "CornerSigma", "WingSigma", "GapWindowDays", "NPortfolios", "StressTestMethod", "PortfolioObjectiveFrac", "ThetaRebalanceTime" }, null, null, null, new pbr::GeneratedClrTypeInfo[] { null, }),
+            new pbr::GeneratedClrTypeInfo(typeof(global::QuantConnect.Algorithm.CSharp.Core.IO.RequestTargetPortfoliosPb), global::QuantConnect.Algorithm.CSharp.Core.IO.RequestTargetPortfoliosPb.Parser, new[]{ "Ts", "Underlying", "Holdings", "MarketDataSnaps", "NContracts", "Params", "ScopedSymbols", "AlgoMode", "Profile", "ThetaMarginBudget", "ThetaMarginScan", "CornerSigma", "WingSigma", "GapWindowDays", "NPortfolios", "StressTestMethod", "PortfolioObjectiveFrac", "ScheduledRebalances", "ForceBootstrap" }, null, null, null, new pbr::GeneratedClrTypeInfo[] { null, }),
             new pbr::GeneratedClrTypeInfo(typeof(global::QuantConnect.Algorithm.CSharp.Core.IO.ResponseTargetPortfoliosPb), global::QuantConnect.Algorithm.CSharp.Core.IO.ResponseTargetPortfoliosPb.Parser, new[]{ "Ts", "Underlying", "TargetPortfolios", "IsLastTransmission", "ElapsedMs", "Profile", "StressTestMethod", "Spot" }, null, null, null, null)
           }));
     }
@@ -616,7 +617,8 @@ namespace QuantConnect.Algorithm.CSharp.Core.IO {
       nPortfolios_ = other.nPortfolios_;
       stressTestMethod_ = other.stressTestMethod_;
       portfolioObjectiveFrac_ = other.portfolioObjectiveFrac_;
-      thetaRebalanceTime_ = other.thetaRebalanceTime_;
+      scheduledRebalances_ = other.scheduledRebalances_.Clone();
+      forceBootstrap_ = other.forceBootstrap_;
       _unknownFields = pb::UnknownFieldSet.Clone(other._unknownFields);
     }
 
@@ -848,20 +850,34 @@ namespace QuantConnect.Algorithm.CSharp.Core.IO {
       }
     }
 
-    /// <summary>Field number for the "theta_rebalance_time" field.</summary>
-    public const int ThetaRebalanceTimeFieldNumber = 18;
-    private string thetaRebalanceTime_ = "";
+    /// <summary>Field number for the "scheduled_rebalances" field.</summary>
+    public const int ScheduledRebalancesFieldNumber = 18;
+    private static readonly pb::FieldCodec<string> _repeated_scheduledRebalances_codec
+        = pb::FieldCodec.ForString(146);
+    private readonly pbc::RepeatedField<string> scheduledRebalances_ = new pbc::RepeatedField<string>();
     /// <summary>
-    /// Theta profile: the daily rebalance time, "HH:MM" on the ET clock. One time sets BOTH t_sod
-    /// and t_eod (one rebalance per day; the hold is one full session, h = 1). Empty = the config's
-    /// t_sod/t_eod (THETA_T_SOD / THETA_T_EOD env or ThetaConfig defaults).
+    /// Theta profile: the day's rebalance schedule, a list of "HH:MM" clock times (ET). Empty keeps
+    /// the server config's `scheduled_rebalances` (THETA_SCHEDULED_REBALANCES or ThetaConfig default).
     /// </summary>
     [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
     [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
-    public string ThetaRebalanceTime {
-      get { return thetaRebalanceTime_; }
+    public pbc::RepeatedField<string> ScheduledRebalances {
+      get { return scheduledRebalances_; }
+    }
+
+    /// <summary>Field number for the "force_bootstrap" field.</summary>
+    public const int ForceBootstrapFieldNumber = 19;
+    private bool forceBootstrap_;
+    /// <summary>
+    /// Set by Lean on forced/startup requests (restart recovery, explicit command). The handler
+    /// treats it as a bootstrap: re-solve and re-arm even if stale in-memory state exists.
+    /// </summary>
+    [global::System.Diagnostics.DebuggerNonUserCodeAttribute]
+    [global::System.CodeDom.Compiler.GeneratedCode("protoc", null)]
+    public bool ForceBootstrap {
+      get { return forceBootstrap_; }
       set {
-        thetaRebalanceTime_ = pb::ProtoPreconditions.CheckNotNull(value, "value");
+        forceBootstrap_ = value;
       }
     }
 
@@ -897,7 +913,8 @@ namespace QuantConnect.Algorithm.CSharp.Core.IO {
       if (NPortfolios != other.NPortfolios) return false;
       if (StressTestMethod != other.StressTestMethod) return false;
       if (!pbc::ProtobufEqualityComparers.BitwiseDoubleEqualityComparer.Equals(PortfolioObjectiveFrac, other.PortfolioObjectiveFrac)) return false;
-      if (ThetaRebalanceTime != other.ThetaRebalanceTime) return false;
+      if(!scheduledRebalances_.Equals(other.scheduledRebalances_)) return false;
+      if (ForceBootstrap != other.ForceBootstrap) return false;
       return Equals(_unknownFields, other._unknownFields);
     }
 
@@ -922,7 +939,8 @@ namespace QuantConnect.Algorithm.CSharp.Core.IO {
       if (NPortfolios != 0) hash ^= NPortfolios.GetHashCode();
       if (StressTestMethod != global::QuantConnect.Algorithm.CSharp.Core.IO.StressTestMethodPb.Earnings) hash ^= StressTestMethod.GetHashCode();
       if (PortfolioObjectiveFrac != 0D) hash ^= pbc::ProtobufEqualityComparers.BitwiseDoubleEqualityComparer.GetHashCode(PortfolioObjectiveFrac);
-      if (ThetaRebalanceTime.Length != 0) hash ^= ThetaRebalanceTime.GetHashCode();
+      hash ^= scheduledRebalances_.GetHashCode();
+      if (ForceBootstrap != false) hash ^= ForceBootstrap.GetHashCode();
       if (_unknownFields != null) {
         hash ^= _unknownFields.GetHashCode();
       }
@@ -997,9 +1015,10 @@ namespace QuantConnect.Algorithm.CSharp.Core.IO {
         output.WriteRawTag(137, 1);
         output.WriteDouble(PortfolioObjectiveFrac);
       }
-      if (ThetaRebalanceTime.Length != 0) {
-        output.WriteRawTag(146, 1);
-        output.WriteString(ThetaRebalanceTime);
+      scheduledRebalances_.WriteTo(output, _repeated_scheduledRebalances_codec);
+      if (ForceBootstrap != false) {
+        output.WriteRawTag(152, 1);
+        output.WriteBool(ForceBootstrap);
       }
       if (_unknownFields != null) {
         _unknownFields.WriteTo(output);
@@ -1067,9 +1086,10 @@ namespace QuantConnect.Algorithm.CSharp.Core.IO {
         output.WriteRawTag(137, 1);
         output.WriteDouble(PortfolioObjectiveFrac);
       }
-      if (ThetaRebalanceTime.Length != 0) {
-        output.WriteRawTag(146, 1);
-        output.WriteString(ThetaRebalanceTime);
+      scheduledRebalances_.WriteTo(ref output, _repeated_scheduledRebalances_codec);
+      if (ForceBootstrap != false) {
+        output.WriteRawTag(152, 1);
+        output.WriteBool(ForceBootstrap);
       }
       if (_unknownFields != null) {
         _unknownFields.WriteTo(ref output);
@@ -1124,8 +1144,9 @@ namespace QuantConnect.Algorithm.CSharp.Core.IO {
       if (PortfolioObjectiveFrac != 0D) {
         size += 2 + 8;
       }
-      if (ThetaRebalanceTime.Length != 0) {
-        size += 2 + pb::CodedOutputStream.ComputeStringSize(ThetaRebalanceTime);
+      size += scheduledRebalances_.CalculateSize(_repeated_scheduledRebalances_codec);
+      if (ForceBootstrap != false) {
+        size += 2 + 1;
       }
       if (_unknownFields != null) {
         size += _unknownFields.CalculateSize();
@@ -1182,8 +1203,9 @@ namespace QuantConnect.Algorithm.CSharp.Core.IO {
       if (other.PortfolioObjectiveFrac != 0D) {
         PortfolioObjectiveFrac = other.PortfolioObjectiveFrac;
       }
-      if (other.ThetaRebalanceTime.Length != 0) {
-        ThetaRebalanceTime = other.ThetaRebalanceTime;
+      scheduledRebalances_.Add(other.scheduledRebalances_);
+      if (other.ForceBootstrap != false) {
+        ForceBootstrap = other.ForceBootstrap;
       }
       _unknownFields = pb::UnknownFieldSet.MergeFrom(_unknownFields, other._unknownFields);
     }
@@ -1269,7 +1291,11 @@ namespace QuantConnect.Algorithm.CSharp.Core.IO {
             break;
           }
           case 146: {
-            ThetaRebalanceTime = input.ReadString();
+            scheduledRebalances_.AddEntriesFrom(input, _repeated_scheduledRebalances_codec);
+            break;
+          }
+          case 152: {
+            ForceBootstrap = input.ReadBool();
             break;
           }
         }
@@ -1356,7 +1382,11 @@ namespace QuantConnect.Algorithm.CSharp.Core.IO {
             break;
           }
           case 146: {
-            ThetaRebalanceTime = input.ReadString();
+            scheduledRebalances_.AddEntriesFrom(ref input, _repeated_scheduledRebalances_codec);
+            break;
+          }
+          case 152: {
+            ForceBootstrap = input.ReadBool();
             break;
           }
         }

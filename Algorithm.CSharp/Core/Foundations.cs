@@ -176,6 +176,7 @@ namespace QuantConnect.Algorithm.CSharp.Core
 
         public Dictionary<Symbol, RiskDiscount> AbsoluteDiscounts = new();
         public OfiBurstAlerter OfiAlerter;
+        internal ComboQuoter Combos;
 
         public Dictionary<Symbol, RiskProfile> RiskProfiles = new();
         public Dictionary<Symbol, GammaScalper> GammaScalpers = new();
@@ -201,6 +202,9 @@ namespace QuantConnect.Algorithm.CSharp.Core
         public HashSet<MarketRegime> beforeEarnings = new() { MarketRegime.PreEarningsReleaseBeforeMarketClose, MarketRegime.PreEarningsRelease };
         public record MMWindow(TimeSpan Start, TimeSpan End);
         public Dictionary<Symbol, DateTime> SignalsLastRun = new();
+        /// <summary>Option contracts parked off-market after an IB condition cancel, and when they resume.</summary>
+        private readonly ConcurrentDictionary<Symbol, DateTime> _optionConditionCanceledUntil = new();
+        private readonly ConcurrentDictionary<Symbol, DateTime> _optionConditionCancelPendingResume = new();
         /// <summary>Per-underlying single-flight gate + worker threads for off-thread signal passes.</summary>
         public readonly SignalRunner SignalRunner = new();
         /// <summary>Backtests run the pass inline (deterministic); live runs it off-thread.</summary>
@@ -293,10 +297,17 @@ namespace QuantConnect.Algorithm.CSharp.Core
         {
             UtilityOrderFactory = utilityOrderFactory;
             OfiAlerter = new OfiBurstAlerter(this, Cfg);
+            Combos = new ComboQuoter(this);
             Log($"{Time} InitializeAlgo: OfiBurstAlerter enabled={Cfg.OfiBurstAlerterEnabled} " +
                 $"offlineSeconds={Cfg.OfiBurstOfflineSeconds:0.#} lookbackMs={Cfg.OfiBurstLookbackMs} " +
                 $"jumpBps=[{string.Join(", ", (Cfg.OfiBurstJumpBps ?? new Dictionary<string, double>()).Select(kv => $"{kv.Key}:{kv.Value:0.##}"))}] " +
-                $"heartbeatSeconds={Cfg.OfiBurstHeartbeatSeconds:0.#} cancelOnTrigger={Cfg.OfiBurstCancelQuotesOnTrigger}.");
+                $"heartbeatSeconds={Cfg.OfiBurstHeartbeatSeconds:0.#} aliveLogSeconds={Cfg.OfiBurstAliveLogSeconds:0.#} " +
+                $"cancelOnTrigger={Cfg.OfiBurstCancelQuotesOnTrigger}.");
+            Log($"{Time} InitializeAlgo: ComboQuoter enabled={Cfg.ComboQuotingEnabled} " +
+                $"backtests=true " +
+                $"discountPerLeg={Cfg.ComboQuoteDiscountPerLeg.ToStringInvariant()} USD/share " +
+                $"(10 cents per 2-leg combo at default 0.05) " +
+                $"cancelExistingOpenOrdersOnStartup={Cfg.CancelExistingOpenOrdersOnStartup}.");
             // Backtests run the pass inline so fills stay deterministic; live runs it off-thread and
             // applies the result on a later slice. Cfg.SignalsAsync can force async in a backtest.
             AsyncSignals = LiveMode || Cfg.SignalsAsync;
@@ -808,6 +819,19 @@ namespace QuantConnect.Algorithm.CSharp.Core
                 }
             }
 
+            // Resume option contracts that were parked off-market by an IB condition cancel once
+            // their wait time has elapsed.
+            foreach (KeyValuePair<Symbol, DateTime> pending in _optionConditionCancelPendingResume.ToArray())
+            {
+                if (Time < pending.Value) continue;
+                _optionConditionCancelPendingResume.TryRemove(pending.Key, out _);
+                Symbol pendingUnderlying = Underlying(pending.Key);
+                if (pendingUnderlying != null && IsMyMarketOpen(pendingUnderlying))
+                {
+                    RunSignals(pendingUnderlying);
+                }
+            }
+
             long perfSignals = 0;
             if (Cfg.PerfProfile)
             {
@@ -903,16 +927,20 @@ namespace QuantConnect.Algorithm.CSharp.Core
             Order order = Transactions.GetOrderById(orderEvent.OrderId);
             if (order.OcaGroup != null)
             {
-                CancelOcaGroup(order.OcaGroup);
+                CancelOcaGroup(order.OcaGroup, orderEvent.OrderId);
             }
         }
 
-        public void CancelOcaGroup(string ocaGroup)
+        public void CancelOcaGroup(string ocaGroup, int? exceptOrderId = null)
         {
+            Combos?.CancelOcaGroup(ocaGroup, $"Canceling OcaGroup: {ocaGroup}", exceptOrderId);
             var tickets = orderTickets.Values.SelectMany(t => t).Where(t => t.OcaGroup == ocaGroup).ToList();
             string tag = $"Canceling OcaGroup: {ocaGroup}";
             tickets.DoForEach(t => Cancel(t, tag));
         }
+
+        /// <summary>ComboQuoter access to the same liveness test used by single-leg tickets.</summary>
+        internal bool IsComboTicketLive(OrderTicket ticket) => IsLiveTicket(ticket);
         /// <summary>
         /// Exercise options to reduce delta if non-RTH
         /// </summary>
@@ -1067,8 +1095,49 @@ namespace QuantConnect.Algorithm.CSharp.Core
             LogPositions();
         }
 
+        /// <summary>
+        /// Cancels broker-restored open orders for this job's traded underlyings before the first
+        /// strategy cycle. A recreated container otherwise adopts leftover BAG/single-leg orders
+        /// from the previous run, holding contracts open on both sides and causing IB error 201.
+        /// Runs only in live/paper because backtests cannot have broker-side open orders at start.
+        /// </summary>
+        private void CancelPreExistingOpenOrdersForTradedUnderlyings()
+        {
+            if (!LiveMode || !Cfg.CancelExistingOpenOrdersOnStartup) return;
+            try
+            {
+                List<OrderTicket> openTickets = Transactions.GetOpenOrderTickets().ToList();
+                if (openTickets.Count == 0)
+                {
+                    Log($"{Time} CancelPreExistingOpenOrders: no pre-existing open orders for traded underlyings.");
+                    return;
+                }
+
+                HashSet<string> traded = new(Cfg.Ticker ?? new HashSet<string>(), StringComparer.OrdinalIgnoreCase);
+                List<OrderTicket> matching = openTickets.Where(t =>
+                {
+                    if (t == null) return false;
+                    Symbol u = Underlying(t.Symbol);
+                    return traded.Contains(u.Value) || traded.Contains(t.Symbol.Value);
+                }).ToList();
+
+                Log($"{Time} CancelPreExistingOpenOrders: found {matching.Count}/{openTickets.Count} pre-existing open order ticket(s) for traded underlyings [{string.Join(", ", traded)}]; canceling.");
+                foreach (OrderTicket ticket in matching)
+                {
+                    string tag = $"{Time} CancelPreExistingOpenOrders: {ticket.Symbol} LeanId={ticket.OrderId} type={ticket.OrderType} status={ticket.Status}";
+                    Cancel(ticket, tag);
+                }
+            }
+            catch (Exception err)
+            {
+                Log($"{Time} CancelPreExistingOpenOrders: failed: {err.Message}");
+            }
+        }
+
         protected virtual void AfterInitializeAlgo()
         {
+            CancelPreExistingOpenOrdersForTradedUnderlyings();
+
             IEnumerable<OrderTicket> openTransactions = Transactions.GetOpenOrderTickets();
 
             Log($"Adding Open Transactions to OrderTickets: {openTransactions.Count()}");
@@ -1500,6 +1569,9 @@ namespace QuantConnect.Algorithm.CSharp.Core
             }
 
             OrderOptionContract(signal, OrderType.Limit);
+            // A new single-leg limit may complete a 2-leg COB pair; refresh combo quotes for the
+            // underlying (opposite-delta pairs only). No-op when the leg is unpaired.
+            Combos?.Sync(Underlying(signal.Symbol));
         }
 
         public int Periods(Resolution? thisResolution = null, int days = 5)
@@ -2093,41 +2165,37 @@ namespace QuantConnect.Algorithm.CSharp.Core
 
             Dictionary<(Symbol, int), string> ocaGroupByUnderlyingDelta = new();
 
-            // Use the remaining tickets as source for OCA groups.                
+            // Use the remaining tickets as source for OCA groups.
             foreach (OrderTicket t in ticketsWithOCAGroupsToReuse)
             {
-                Symbol ticketUnderlying = Underlying(t.Symbol);
-
                 // Never adopt a ticket whose group is closed, and never adopt a dead ticket: once
                 // Lean marks a group Canceled/Filled the id is dead for the rest of the run, so
-                // seeding from a ticket that still carries it poisons every later signal — one
-                // stuck ticket blocked BA for a whole session with "because OcaGroupStatus=Canceled".
-                // A live group (including a partially filled one) still donates its id, which is the
-                // whole point of the OCA: new orders on the same underlying and delta sign join it.
+                // seeding from a ticket that still carries it poisons every later signal.
                 if (!IsLiveTicket(t))
                 {
                     continue;
                 }
 
+                Symbol ticketUnderlying = Underlying(t.Symbol);
                 decimal spot = MidPrice(ticketUnderlying);
-
-                double delta = OptionContractWrap.E(this, (Option)Securities[t.Symbol], Time.Date).Delta(MidIVSsviRisk(t.Symbol), spot);
+                double delta = OptionContractWrap.E(this, (Option)Securities[t.Symbol], Time.Date)
+                    .Delta(MidIVSsviRisk(t.Symbol), spot);
                 if (!double.IsFinite(delta)) continue;
 
-                // Group by the delta the FILL would add to the book, not by the option's delta sign:
-                // buying a +0.5 call and selling the same call move portfolio delta in opposite
-                // directions, and putting them in one OCA group makes one block the other.
+                // Group by the delta the fill would add to the book: buying a +0.5 call and
+                // selling the same call move portfolio delta in opposite directions.
                 var key = (t.Symbol.Underlying, Math.Sign(delta * (double)t.Quantity));
-                if (ocaGroupByUnderlyingDelta.ContainsKey(key)) continue;   // an older live ticket already donates this group
+                if (ocaGroupByUnderlyingDelta.ContainsKey(key)) continue;
                 ocaGroupByUnderlyingDelta[key] = t.OcaGroup;
             }
-            // Now for every signal, if (underlying, sing(delta)) is found in dict, assign its OCA group to the signal
+
             foreach (Signal s in signals)
             {
                 decimal spot = MidPrice(Underlying(s.Symbol));
-                double delta = OptionContractWrap.E(this, (Option)Securities[s.Symbol], Time.Date).Delta(MidIVSsviRisk(s.Symbol), spot);
-                // Quantity is signed on the utility order (negative for a sell), so this is the delta
-                // the fill would add to the book.
+                double delta = OptionContractWrap.E(this, (Option)Securities[s.Symbol], Time.Date)
+                    .Delta(MidIVSsviRisk(s.Symbol), spot);
+                // Quantity is signed on the utility order (negative for a sell), so this is the
+                // delta the fill would add to the book.
                 int deltaSign = double.IsFinite(delta) && s.UtilityOrder != null
                     ? Math.Sign(delta * (double)s.UtilityOrder.Quantity)
                     : 0;
@@ -2230,6 +2298,10 @@ namespace QuantConnect.Algorithm.CSharp.Core
                 signalByUnderlying = AssignOCAGroups(signalByUnderlying, remainingLiveTickets);
 
                 AddSignals(signalByUnderlying);
+                // Single-leg orders are now queued/submitted; ComboQuoter builds or refreshes COB
+                // combo limits from those live leg limits. If AddSignals was blocked, the
+                // post-submit hook in SubmitSignal/UpdateLimitPrice will retry on the next event.
+                Combos?.Sync(underlying);
             }
         }
 
@@ -2498,6 +2570,7 @@ namespace QuantConnect.Algorithm.CSharp.Core
                     // No desired orders remain for this underlying: clear its target-leg snapshot
                     // so the observer stops keeping combos alive for it.
                     PublishTargetOptionLegs(underlying, Array.Empty<(Symbol, OrderDirection)>());
+                    Combos?.CancelUnderlying(underlying, $"{Time} ApplySignals: no desired signals");
                 }
                 SignalsLastRun[underlying] = Time;
             }
@@ -2553,6 +2626,8 @@ namespace QuantConnect.Algorithm.CSharp.Core
                 tickets = orderTickets.SelectMany(t => t.Value).ToList();
             }
 
+            Combos?.CancelAll($"CancelOpenOptionTickets: {Time}");
+
             foreach (OrderTicket t in tickets.Where(t => t.Status != OrderStatus.Invalid && t.Symbol.SecurityType == SecurityType.Option))
             {
                 // Keep every order the CURRENT target still wants. Cancelling a working order to
@@ -2577,13 +2652,6 @@ namespace QuantConnect.Algorithm.CSharp.Core
             LogRisk();
             LogPnL();
             LogOrderTickets();
-            // Sweep-pricing trial counters on the real 15-minute schedule (LogPortfolioHighLevel only
-            // runs once a day, which is why the first trial produced a single interval). Quiet unless
-            // the vega walk is enabled.
-            if (RiskScenarioHandler.SweepVegaRuns > 0)
-            {
-                Log($"{Time} {RiskScenarioHandler.LogSweepVegaStats()}");
-            }
             Log($"{Time} LogRiskSchedule. IsMarketOpen(symbolSubscribed)={IsMyMarketOpen(symbolSubscribed)}, symbolSubscribed={symbolSubscribed}");
         }
 
@@ -2689,6 +2757,12 @@ namespace QuantConnect.Algorithm.CSharp.Core
             if (symbol.SecurityType == SecurityType.Option && IsOfiBurstOffline(Underlying(symbol)))
             {
                 LogOfiBlocked(Underlying(symbol), "IsOrderValid");
+                return false;
+            }
+            if (symbol.SecurityType == SecurityType.Option && IsOptionConditionCancelCooldown(symbol, out DateTime conditionUntil))
+            {
+                QuickLog(new Dictionary<string, string> { { "topic", "EXECUTION.IsOrderValid" }, { "msg",
+                    $"{symbol} blocked — OptionCancelBand cooldown until {conditionUntil:HH:mm:ss}." } });
                 return false;
             }
 
@@ -2807,6 +2881,7 @@ namespace QuantConnect.Algorithm.CSharp.Core
             // RiskScenarioHandler.NoteOptionTicket - it used to be written from a pricing getter, so
             // the clock depended on which contract asked for a price first).
             RiskScenarioHandler.NoteOptionTicket(orderTicket);
+            ClearOptionConditionCancel(orderTicket.Symbol);
 
             if (quote != null)
             {
@@ -2925,6 +3000,9 @@ namespace QuantConnect.Algorithm.CSharp.Core
             limitPrice = quantity < 0 ? Math.Max(limitPrice, contract.BidPrice) : Math.Min(limitPrice, contract.AskPrice);
 
             OrderTicket orderTicket;
+            InteractiveBrokersOrderProperties orderProperties = orderType == OrderType.Limit
+                ? OptionCancelBandProperties(contract, quote)
+                : null;
 
             switch (orderType)
             {
@@ -2943,7 +3021,11 @@ namespace QuantConnect.Algorithm.CSharp.Core
                 //OrderIdIV[orderTicket.OrderId] = quote.IVPrice;
                 //break;
                 case OrderType.Limit:
-                    orderTicket = LimitOrder(contract.Symbol, quantity, limitPrice, tag, ocaGroup: signal.OcaGroup, ocaType: signal.OcaType);
+                    orderTicket = LimitOrder(contract.Symbol, quantity, limitPrice, tag, orderProperties: orderProperties, ocaGroup: signal.OcaGroup, ocaType: signal.OcaType);
+                    if (orderProperties != null)
+                    {
+                        Log($"{Time} IBCancelBand SET {contract.Symbol}: {string.Join(" | ", orderProperties.Conditions)}");
+                    }
                     break;
 
                 case OrderType.Market:
@@ -2957,6 +3039,167 @@ namespace QuantConnect.Algorithm.CSharp.Core
             LogOrderTicket(orderTicket);
             StoreOrderTicket(orderTicket, quote, signal.UtilityOrder);
             return orderTicket;
+        }
+
+        /// <summary>
+        /// Builds the IBKR conditional-cancel properties for a resting option Limit order: cancel if
+        /// the underlying trades outside spot +/- a delta-scaled spot half range. Disabled when
+        /// OptionCancelBandHalfRangeBpsFor(ticker) &lt;= 0; returns null when disabled or when spot,
+        /// IV or delta are unavailable. The thresholds are fixed at order placement: IB does not
+        /// support modifying conditions on a working order, so each new order re-anchors the band.
+        /// </summary>
+        private InteractiveBrokersOrderProperties OptionCancelBandProperties(Option contract, Quote<Option> quote)
+        {
+            string ticker = contract.Underlying.Symbol.Value;
+            double halfRangeBps = Cfg.OptionCancelBandHalfRangeBpsFor(ticker);
+            if (halfRangeBps <= 0)
+            {
+                return null;
+            }
+
+            decimal spot = MidPrice(contract.Underlying.Symbol);
+            if (spot <= 0m)
+            {
+                spot = contract.Underlying.Price;
+            }
+            if (spot <= 0m)
+            {
+                return null;
+            }
+
+            if (!double.IsFinite(quote.IVPrice) || quote.IVPrice <= 0)
+            {
+                return null;
+            }
+
+            double delta;
+            try
+            {
+                delta = OptionContractWrap.E(this, contract, Time.Date).Delta(quote.IVPrice);
+            }
+            catch (Exception err)
+            {
+                Log($"{Time} OptionCancelBandProperties: {contract.Symbol} delta failed: {err.Message}");
+                return null;
+            }
+
+            if (!double.IsFinite(delta) || delta == 0)
+            {
+                return null;
+            }
+
+            var conditions = InteractiveBrokersPriceCondition.DeltaScaledPriceCancelBand(
+                contract.Underlying.Symbol,
+                spot,
+                delta,
+                halfRangeBps,
+                Cfg.OptionCancelBandDeltaFloor,
+                Cfg.OptionCancelBandMinHalfRange,
+                Cfg.OptionCancelBandTriggerMethod);
+
+            return new InteractiveBrokersOrderProperties
+            {
+                Conditions = conditions,
+                ConditionsCancelOrder = true
+            };
+        }
+
+        /// <summary>
+        /// True when spot has drifted far enough from the current cancel-band centre that the band
+        /// should be re-anchored even though the limit price is unchanged. Without this a resting
+        /// quote whose limit moves slowly keeps a stale band and gets cancelled by ordinary drift.
+        /// </summary>
+        private bool ShouldRefreshCancelBand(Option option, OrderTicket ticket)
+        {
+            double fraction = Cfg.OptionCancelBandReanchorFraction;
+            if (fraction <= 0) return false;
+            if (Cfg.OptionCancelBandHalfRangeBpsFor(option.Underlying.Symbol.Value) <= 0) return false;
+            var conditions = ticket.Conditions;
+            if (conditions == null || conditions.Count == 0) return true;
+            decimal lower = decimal.MaxValue;
+            decimal upper = decimal.MinValue;
+            foreach (InteractiveBrokersPriceCondition condition in conditions)
+            {
+                if (condition == null) continue;
+                if (condition.Price < lower) lower = condition.Price;
+                if (condition.Price > upper) upper = condition.Price;
+            }
+            if (lower == decimal.MaxValue || upper <= lower) return true;
+            decimal center = (lower + upper) / 2m;
+            decimal halfRange = (upper - lower) / 2m;
+            decimal spot = MidPrice(option.Underlying.Symbol);
+            return spot > 0 && Math.Abs(spot - center) >= halfRange * (decimal)fraction;
+        }
+
+        /// <summary>
+        /// Backtest-only simulation of the Interactive Brokers conditional-cancel band. IB evaluates
+        /// these conditions broker-side in live/paper; the BacktestingBrokerage has no notion of
+        /// them, so the same OR/AND price-condition rules are evaluated here against the underlying
+        /// mid price. Returns true when the band was hit and the ticket was cancelled.
+        /// </summary>
+        private bool SimulateOptionCancelBand(Option option, OrderTicket ticket)
+        {
+            if (LiveMode)
+            {
+                return false;
+            }
+
+            var conditions = ticket.Conditions;
+            if (conditions == null || conditions.Count == 0)
+            {
+                return false;
+            }
+
+            Symbol underlying = option.Underlying.Symbol;
+            for (int i = 0; i < conditions.Count; i++)
+            {
+                if (conditions[i].Symbol != underlying)
+                {
+                    return false; // only same-underlying spot conditions are simulated
+                }
+            }
+
+            decimal spot = MidPrice(underlying);
+            if (spot <= 0m)
+            {
+                spot = option.Underlying.Price;
+            }
+            if (spot <= 0m)
+            {
+                return false;
+            }
+
+            bool hit = false;
+            InteractiveBrokersPriceCondition trigger = null;
+            for (int i = 0; i < conditions.Count; i++)
+            {
+                InteractiveBrokersPriceCondition condition = conditions[i];
+                bool met = condition.IsMore ? spot >= condition.Price : spot <= condition.Price;
+                if (i == 0)
+                {
+                    hit = met;
+                    trigger = met ? condition : null;
+                }
+                else
+                {
+                    bool conjunction = conditions[i - 1].IsConjunctionConnection;
+                    hit = conjunction ? hit && met : hit || met;
+                    if (hit && trigger == null)
+                    {
+                        trigger = condition;
+                    }
+                }
+            }
+
+            if (!hit)
+            {
+                return false;
+            }
+
+            string tag = $"IBCancelBand hit: spot={spot} trigger={trigger} conditions=[{string.Join(" | ", conditions)}]";
+            Log($"{Time} IBCancelBand CANCEL {option.Symbol} LeanID={ticket.OrderId} spot={spot} trigger={trigger} conditions=[{string.Join(" | ", conditions)}]");
+            Cancel(ticket, tag);
+            return true;
         }
         /// <summary>One line per minute per equity: how many filtered quote ticks arrived versus the
         /// second bars they replace, and how many of those ticks moved the mid. BBO-change ticks are
@@ -3003,6 +3246,7 @@ namespace QuantConnect.Algorithm.CSharp.Core
             if (!security.Symbol.IsCanonical())
             {
                 UpdateLimitOrder(security);
+                Combos?.Sync(security.Underlying.Symbol);
             }
         }
         
@@ -3075,6 +3319,14 @@ namespace QuantConnect.Algorithm.CSharp.Core
                 if (orderSubmittedPartialFilledUpdated.Contains(ticket.Status) && ticket.OrderType == OrderType.Limit &&
                     (ticket.CancelRequest == null || ticket.CancelRequest.Status == OrderRequestStatus.Error))
                 {
+                    // Backtest only: IB order conditions are broker-side in live/paper and never run in
+                    // the BacktestingBrokerage. Evaluate the band against the underlying mid here so a
+                    // backtest exercises the same cancel trigger; live relies on IB's condition engine.
+                    if (SimulateOptionCancelBand(option, ticket))
+                    {
+                        continue;
+                    }
+
                     decimal tickSize = TickSize(symbol);
                     decimal limitPrice = ticket.Get(OrderField.LimitPrice);
 
@@ -3113,10 +3365,18 @@ namespace QuantConnect.Algorithm.CSharp.Core
                     {
                         // refactor this into a function logging attributes of an order ticket or extension of orderticket.
                         var tag = $"{Time}: UPDATE LIMIT Price Symbol={symbol}, Quantity={ticket.Quantity}, LeanId={ticket.OrderId}, OcaGroup/Type={ticket.OcaGroup}/{ticket.OcaType}, currentLimitPrice={limitPrice}, newLimitPrice={idealLimitPrice}, Bid={option.BidPrice}, Ask={option.AskPrice}";
-                        var response = ticket.UpdateLimitPrice(idealLimitPrice, tag);
+                        // Re-anchor the IB cancel band to the current mid on every limit update: the
+                        // band is a jump guard around the quote's spot, not a fixed fence around the
+                        // spot at placement.
+                        var cancelBand = OptionCancelBandProperties(option, quote)?.Conditions;
+                        var response = ticket.UpdateLimitPrice(idealLimitPrice, tag, cancelBand);
                         if (Cfg.LogOrderUpdates || LiveMode)
                         {
                             Log($"{tag}, Response: {response}, IsProcessed: {response.IsProcessed}");
+                            if (cancelBand != null && cancelBand.Count > 0)
+                            {
+                                Log($"{Time} IBCancelBand SET {symbol} (update): {string.Join(" | ", cancelBand)}");
+                            }
                         }
                         Quotes[ticket.OrderId] = quote;
                     }
@@ -3124,6 +3384,22 @@ namespace QuantConnect.Algorithm.CSharp.Core
                     {
                         Log($"{Time}: UpdateLimitOrderOption: Price too small Not updating. Symbol={symbol}, limitPrice={limitPrice}, tickSize={tickSize}");
                         //Cancel(ticket);
+                    }
+                    else if (ShouldRefreshCancelBand(option, ticket))
+                    {
+                        // Limit price unchanged, but spot moved away from the band centre: re-anchor
+                        // the IB cancel band around the current mid without touching the price.
+                        var cancelBand = OptionCancelBandProperties(option, quote)?.Conditions;
+                        if (cancelBand != null && cancelBand.Count > 0)
+                        {
+                            var tag = $"{Time}: UPDATE CANCEL BAND Symbol={symbol}, LeanId={ticket.OrderId}, Bid={option.BidPrice}, Ask={option.AskPrice}";
+                            var response = ticket.UpdateConditions(cancelBand, tag);
+                            if (Cfg.LogOrderUpdates || LiveMode)
+                            {
+                                Log($"{tag}, Response: {response}, IsProcessed: {response.IsProcessed}");
+                                Log($"{Time} IBCancelBand SET {symbol} (update): {string.Join(" | ", cancelBand)}");
+                            }
+                        }
                     }
 
                     // Quantity - low overhead. SignalQuantity needs risk metrics that are also fetched for getting a price and cached.
@@ -3299,15 +3575,17 @@ namespace QuantConnect.Algorithm.CSharp.Core
         }
 
         /// <summary>
-        /// Fee. 0.005 USD per share. Minimum 1 USD per trade. Max 1% of trade value. Objective of this function is return the maximum quantity that would still be worth paying the minimum fee of 1 USD of 1% of trade value.
+        /// Fee. 0.0035 USD per share. Minimum 0.35 USD per trade. Max 1% of trade value.
+        /// IBKR Pro Tiered lowest monthly volume band (<= 300,000 shares). Objective of this
+        /// function is return the quantity at which the per-share fee reaches the minimum fee.
         /// </summary>
         /// <param name="symbol"></param>
         /// <returns></returns>
         public decimal QuantityExceedingMinimumBrokerageFee(Symbol symbol)
         {
-            return 1 / 0.005m; // Get as many shares as fee/stock allows up to min Fee of 1 USD
+            return 0.35m / 0.0035m; // 100 shares: 0.0035/share reaches the 0.35 USD minimum
             //return Math.Min(
-            //    1 / 0.005m, // Get as many shares as possible for 1 USD
+            //    0.35m / 0.0035m, // Get as many shares as possible for 0.35 USD
             //    // Q * Securities[Underlying(symbol)].Price * 0.01m // Max at 1% of trade value. 
             //    );  
         }
@@ -3322,7 +3600,7 @@ namespace QuantConnect.Algorithm.CSharp.Core
         {
             return symbol.SecurityType switch
             {
-                SecurityType.Equity => Math.Abs(Math.Max(quantity * 0.005m, 1.05m)),
+                SecurityType.Equity => Math.Abs(Math.Max(quantity * 0.0035m, 0.35m)),
                 SecurityType.Option => Math.Abs(quantity * 0.65m),
             };
         }
@@ -3347,8 +3625,8 @@ namespace QuantConnect.Algorithm.CSharp.Core
         public decimal MaxLongRespectingDeltaQuantity(Symbol symbol, OrderDirection orderDirection)
         {
             decimal absMaxLongPosRespectingQuantity;
-            /// Want to avoid minimum fee payment of 1 USD/stock trade, hence looking to hit a delta that causes at least an equity fee of 1 USD during hedding and minimizes an absolute delta increase.
-            /// So the target delta is +/-200.
+            /// Want to avoid minimum fee payment of 0.35 USD/stock trade, hence looking to hit a delta that causes at least an equity fee of 0.35 USD during hedding and minimizes an absolute delta increase.
+            /// So the target delta is +/-100.
             /// For more expensive stocks, wouldn't want to increase equity position too quickly, hence not exceed 5k long position. configurable
 
             // Find the delta that would cause an equity position of long max 5k if filled. No restriction for shorting
@@ -3500,8 +3778,8 @@ namespace QuantConnect.Algorithm.CSharp.Core
 
             //decimal signalQuantityFraction = Cfg.SignalQuantityFraction.TryGetValue(Underlying(symbol).Value, out signalQuantityFraction) ? signalQuantityFraction : Cfg.SignalQuantityFraction[CfgDefault];
             //absQuantity /= signalQuantityFraction;
-            /// Want to avoid minimum fee payment of 1 USD/stock trade, hence looking to hit a delta that causes at least an equity fee of 1 USD during hedding and minimizes an absolute delta increase.
-            /// So the target delta is +/-200.
+            /// Want to avoid minimum fee payment of 0.35 USD/stock trade, hence looking to hit a delta that causes at least an equity fee of 0.35 USD during hedding and minimizes an absolute delta increase.
+            /// So the target delta is +/-100.
             /// For more expensive stocks, wouldn't want to increase equity position too quickly, hence not exceed 5k long position. configurable
             /// 
             if (ManualOrderInstructionBySymbol.ContainsKey(symbol.Value) && Cfg.ExecuteManualOrderInstructions)
@@ -3762,6 +4040,52 @@ namespace QuantConnect.Algorithm.CSharp.Core
             return OfiAlerter != null && OfiAlerter.IsOffline(underlying, UtcTime);
         }
 
+        /// <summary>True while an option contract is off-market after an IB condition cancel.</summary>
+        private bool IsOptionConditionCancelCooldown(Symbol symbol, out DateTime until)
+        {
+            until = default;
+            if (!_optionConditionCanceledUntil.TryGetValue(symbol, out DateTime when)) return false;
+            if (Time < when)
+            {
+                until = when;
+                return true;
+            }
+            _optionConditionCanceledUntil.TryRemove(symbol, out _);
+            return false;
+        }
+
+        /// <summary>
+        /// Parks an option after its resting limit order was cancelled by the IB conditional cancel
+        /// band: keep the sweep state/anchors, keep the contract off-market for the configured wait,
+        /// then resume quoting (the sweep walk continues from the original clock, not from ratio 0).
+        /// </summary>
+        protected void NoteOptionConditionCanceled(OrderTicket ticket)
+        {
+            if (ticket == null || ticket.Symbol.SecurityType != SecurityType.Option) return;
+            double waitSeconds = Math.Max(0.0, Cfg.OptionCancelBandWaitSeconds);
+            DateTime until = Time + TimeSpan.FromSeconds(waitSeconds);
+            if (waitSeconds > 0 && _optionConditionCanceledUntil.TryGetValue(ticket.Symbol, out DateTime existingUntil) && existingUntil == until)
+            {
+                return; // duplicate order event for the same cancel
+            }
+            if (waitSeconds > 0)
+            {
+                _optionConditionCanceledUntil[ticket.Symbol] = until;
+                _optionConditionCancelPendingResume[ticket.Symbol] = until;
+            }
+            OrderDirection direction = Num2Direction(ticket.Quantity);
+            RiskScenarioHandler?.NoteConditionCancel(ticket.Symbol, direction);
+            Log($"{Time} OptionCancelBand: {ticket.Symbol} condition-canceled LeanID={ticket.OrderId} — " +
+                $"sweep parked, off market {waitSeconds:0.#}s (resume at {until:HH:mm:ss}).");
+        }
+
+        /// <summary>Clears the off-market park once a new ticket for the contract is stored.</summary>
+        private void ClearOptionConditionCancel(Symbol symbol)
+        {
+            _optionConditionCanceledUntil.TryRemove(symbol, out _);
+            _optionConditionCancelPendingResume.TryRemove(symbol, out _);
+        }
+
         private void LogOfiBlocked(Symbol underlying, string gate)
         {
             OfiAlerter?.LogBlocked(underlying, UtcTime, gate);
@@ -3794,6 +4118,7 @@ namespace QuantConnect.Algorithm.CSharp.Core
                 Cancel(ticket, tag);
                 canceled++;
             }
+            Combos?.CancelUnderlying(underlying, $"CancelOptionTicketsForUnderlying: {reason}");
             return canceled;
         }
 

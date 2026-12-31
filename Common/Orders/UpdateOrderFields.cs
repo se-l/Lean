@@ -13,6 +13,8 @@
  * limitations under the License.
 */
 
+using System.Collections.Generic;
+
 namespace QuantConnect.Orders
 {
     /// <summary>
@@ -44,6 +46,15 @@ namespace QuantConnect.Orders
         /// The trailing stop order trailing amount
         /// </summary>
         public decimal? TrailingAmount { get; set; }
+
+        /// <summary>
+        /// Returns replacement Interactive Brokers order conditions. Non-null replaces the
+        /// conditions of an Interactive Brokers order; null leaves them unchanged.
+        /// TWS API order modification only supports price, quantity and time-in-force changes;
+        /// verify that IB accepts changing condition thresholds on a working order before relying
+        /// on this for live orders (otherwise re-place the order with the new conditions).
+        /// </summary>
+        public List<InteractiveBrokersPriceCondition> Conditions { get; set; }
 
         /// <summary>
         /// Specify to update the order's tag

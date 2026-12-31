@@ -37,6 +37,15 @@ namespace QuantConnect.Algorithm.CSharp.Core
             public DateTime NextHeartbeatUtc;
             public DateTime NextExtendLogUtc;
             public DateTime NextCancelSweepUtc;
+            public DateTime NextAliveLogUtc;
+            public long TicksSinceAlive;
+            public long MoveSamplesSinceAlive;
+            public long TotalTicks;
+            public double MaxAbsMoveBpsSinceAlive;
+            public double LastMoveBps;
+            public decimal LastBid;
+            public decimal LastAsk;
+            public decimal LastMid;
             public int Triggers;
             public DateTime LastBlackoutLogDate = DateTime.MinValue;
             public readonly Dictionary<string, DateTime> BlockedLogAt = new();
@@ -64,6 +73,10 @@ namespace QuantConnect.Algorithm.CSharp.Core
             // open spike cannot keep the OFI timer alive past the NoThetaQuotingPeriods end.
             if (_algo.IsInNoThetaQuotingPeriod(underlying))
             {
+                state.NextAliveLogUtc = DateTime.MinValue;
+                state.TicksSinceAlive = 0;
+                state.MoveSamplesSinceAlive = 0;
+                state.MaxAbsMoveBpsSinceAlive = 0;
                 if (state.Points.Count > 0 || state.OfflineUntilUtc != DateTime.MinValue)
                 {
                     bool wasOfflineBlackout = state.OfflineUntilUtc > nowUtc;
@@ -102,6 +115,19 @@ namespace QuantConnect.Algorithm.CSharp.Core
             }
 
             decimal mid = (bid + ask) / 2m;
+            state.TotalTicks++;
+            state.TicksSinceAlive++;
+            state.LastBid = bid;
+            state.LastAsk = ask;
+            state.LastMid = mid;
+            if (state.NextAliveLogUtc == DateTime.MinValue && _cfg.OfiBurstAliveLogSeconds > 0)
+            {
+                state.NextAliveLogUtc = nowUtc.AddSeconds(Math.Max(1.0, _cfg.OfiBurstAliveLogSeconds));
+                state.TicksSinceAlive = 1;
+                state.MoveSamplesSinceAlive = 0;
+                state.MaxAbsMoveBpsSinceAlive = 0;
+            }
+
             long ticks = nowUtc.Ticks;
             if (state.Points.Count > 0 && state.Points[^1].Ticks == ticks)
             {
@@ -130,11 +156,21 @@ namespace QuantConnect.Algorithm.CSharp.Core
                     break;
                 }
             }
-            if (anchor == null || anchor.Mid <= 0m) return;
-
-            double moveBps = (double)((mid / anchor.Mid) - 1m) * 1e4;
             double thresholdBps = JumpBps(underlying);
-            if (Math.Abs(moveBps) < thresholdBps) return;
+            double moveBps = 0;
+            bool haveMove = anchor != null && anchor.Mid > 0m;
+            if (haveMove)
+            {
+                moveBps = (double)((mid / anchor.Mid) - 1m) * 1e4;
+                state.MoveSamplesSinceAlive++;
+                state.LastMoveBps = moveBps;
+                state.MaxAbsMoveBpsSinceAlive = Math.Max(state.MaxAbsMoveBpsSinceAlive, Math.Abs(moveBps));
+            }
+            if (!haveMove || Math.Abs(moveBps) < thresholdBps)
+            {
+                LogAliveIfDue(underlying, state, nowUtc, thresholdBps, lookbackMs);
+                return;
+            }
 
             bool wasOffline = state.OfflineUntilUtc > nowUtc;
             DateTime newUntil = nowUtc.AddSeconds(Math.Max(0.001, _cfg.OfiBurstOfflineSeconds));
@@ -148,6 +184,10 @@ namespace QuantConnect.Algorithm.CSharp.Core
             if (wasOffline == false)
             {
                 state.NextCancelSweepUtc = nowUtc.AddSeconds(Math.Max(0.1, _cfg.OfiBurstCancelSweepSeconds));
+                state.NextAliveLogUtc = DateTime.MinValue;
+                state.TicksSinceAlive = 0;
+                state.MoveSamplesSinceAlive = 0;
+                state.MaxAbsMoveBpsSinceAlive = 0;
             }
 
             bool logThisTrigger = !wasOffline ||
@@ -241,11 +281,45 @@ namespace QuantConnect.Algorithm.CSharp.Core
             DateTime expired = state.OfflineUntilUtc;
             state.OfflineUntilUtc = DateTime.MinValue;
             state.NextHeartbeatUtc = DateTime.MinValue;
+            state.NextAliveLogUtc = _cfg.OfiBurstAliveLogSeconds > 0
+                ? nowUtc.AddSeconds(Math.Max(1.0, _cfg.OfiBurstAliveLogSeconds))
+                : DateTime.MinValue;
+            state.TicksSinceAlive = 0;
+            state.MoveSamplesSinceAlive = 0;
+            state.MaxAbsMoveBpsSinceAlive = 0;
             MetricOffline(underlying, 0);
             LogEvent(underlying, "REOPEN",
                 ("expired_utc", expired.ToString("O")),
                 ("overdue_ms", ((nowUtc - expired).TotalMilliseconds).ToString("0", CultureInfo.InvariantCulture)),
                 ("triggers", state.Triggers.ToString(CultureInfo.InvariantCulture)));
+        }
+
+        private void LogAliveIfDue(Symbol underlying, State state, DateTime nowUtc,
+                                   double thresholdBps, double lookbackMs)
+        {
+            if (_cfg.OfiBurstAliveLogSeconds <= 0 || state.NextAliveLogUtc == DateTime.MinValue) return;
+            if (nowUtc < state.NextAliveLogUtc) return;
+
+            LogEvent(underlying, "ALIVE",
+                ("state", "ONLINE"),
+                ("ticks", state.TicksSinceAlive.ToString(CultureInfo.InvariantCulture)),
+                ("total_ticks", state.TotalTicks.ToString(CultureInfo.InvariantCulture)),
+                ("samples", state.Points.Count.ToString(CultureInfo.InvariantCulture)),
+                ("move_samples", state.MoveSamplesSinceAlive.ToString(CultureInfo.InvariantCulture)),
+                ("mid", state.LastMid.ToString("0.####", CultureInfo.InvariantCulture)),
+                ("bid", state.LastBid.ToString("0.####", CultureInfo.InvariantCulture)),
+                ("ask", state.LastAsk.ToString("0.####", CultureInfo.InvariantCulture)),
+                ("move_bps", state.LastMoveBps.ToString("0.###", CultureInfo.InvariantCulture)),
+                ("max_abs_move_bps", state.MaxAbsMoveBpsSinceAlive.ToString("0.###", CultureInfo.InvariantCulture)),
+                ("threshold_bps", thresholdBps.ToString("0.###", CultureInfo.InvariantCulture)),
+                ("lookback_ms", lookbackMs.ToString("0", CultureInfo.InvariantCulture)),
+                ("alive_interval_s", _cfg.OfiBurstAliveLogSeconds.ToString("0.#", CultureInfo.InvariantCulture)),
+                ("triggers", state.Triggers.ToString(CultureInfo.InvariantCulture)));
+
+            state.NextAliveLogUtc = nowUtc.AddSeconds(Math.Max(1.0, _cfg.OfiBurstAliveLogSeconds));
+            state.TicksSinceAlive = 0;
+            state.MoveSamplesSinceAlive = 0;
+            state.MaxAbsMoveBpsSinceAlive = 0;
         }
 
         private void LogHeartbeat(Symbol underlying, State state, DateTime nowUtc)

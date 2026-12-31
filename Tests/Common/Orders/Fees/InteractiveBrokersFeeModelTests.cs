@@ -51,7 +51,7 @@ namespace QuantConnect.Tests.Common.Orders.Fees
             );
 
             Assert.AreEqual(Currencies.USD, fee.Value.Currency);
-            Assert.AreEqual(1m, fee.Value.Amount);
+            Assert.AreEqual(0.35m, fee.Value.Amount);
         }
 
         [Test]
@@ -68,7 +68,7 @@ namespace QuantConnect.Tests.Common.Orders.Fees
             );
 
             Assert.AreEqual(Currencies.USD, fee.Value.Currency);
-            Assert.AreEqual(5m, fee.Value.Amount);
+            Assert.AreEqual(3.5m, fee.Value.Amount);
         }
 
         [TestCaseSource(nameof(USAFuturesFeeTestCases))]
@@ -128,17 +128,17 @@ namespace QuantConnect.Tests.Common.Orders.Fees
             Assert.AreEqual(expectedFee, fee.Value.Amount);
         }
 
-        [TestCase(OrderType.ComboMarket, 0.01, 250)]
-        [TestCase(OrderType.ComboLimit, 0.01, 250)]
-        [TestCase(OrderType.ComboLegLimit, 0.01, 250)]
-        [TestCase(OrderType.Limit, 0.01, 250)]
-        [TestCase(OrderType.StopLimit, 0.01, 250)]
-        [TestCase(OrderType.LimitIfTouched, 0.01, 250)]
-        [TestCase(OrderType.StopMarket, 0.01, 250)]
-        [TestCase(OrderType.TrailingStop, 0.01, 250)]
-        [TestCase(OrderType.Market, 0.01, 250)]
-        [TestCase(OrderType.MarketOnClose, 0.01, 250)]
-        [TestCase(OrderType.MarketOnOpen, 0.01, 250)]
+        [TestCase(OrderType.ComboMarket, 0.01, 650)]
+        [TestCase(OrderType.ComboLimit, 0.01, 650)]
+        [TestCase(OrderType.ComboLegLimit, 0.01, 650)]
+        [TestCase(OrderType.Limit, 0.01, 650)]
+        [TestCase(OrderType.StopLimit, 0.01, 650)]
+        [TestCase(OrderType.LimitIfTouched, 0.01, 650)]
+        [TestCase(OrderType.StopMarket, 0.01, 650)]
+        [TestCase(OrderType.TrailingStop, 0.01, 650)]
+        [TestCase(OrderType.Market, 0.01, 650)]
+        [TestCase(OrderType.MarketOnClose, 0.01, 650)]
+        [TestCase(OrderType.MarketOnOpen, 0.01, 650)]
         [TestCase(OrderType.ComboMarket, 0.2, 650)]
         [TestCase(OrderType.ComboLimit, 0.2, 650)]
         [TestCase(OrderType.ComboLegLimit, 0.2, 650)]
@@ -150,17 +150,17 @@ namespace QuantConnect.Tests.Common.Orders.Fees
         [TestCase(OrderType.Market, 0.2, 650)]
         [TestCase(OrderType.MarketOnClose, 0.2, 650)]
         [TestCase(OrderType.MarketOnOpen, 0.2, 650)]
-        [TestCase(OrderType.ComboMarket, 0.07, 500)]
-        [TestCase(OrderType.ComboLimit, 0.07, 500)]
-        [TestCase(OrderType.ComboLegLimit, 0.07, 500)]
-        [TestCase(OrderType.Limit, 0.07, 500)]
-        [TestCase(OrderType.StopLimit, 0.07, 500)]
-        [TestCase(OrderType.LimitIfTouched, 0.07, 500)]
-        [TestCase(OrderType.StopMarket, 0.07, 500)]
-        [TestCase(OrderType.TrailingStop, 0.07, 500)]
-        [TestCase(OrderType.Market, 0.07, 500)]
-        [TestCase(OrderType.MarketOnClose, 0.07, 500)]
-        [TestCase(OrderType.MarketOnOpen, 0.07, 500)]
+        [TestCase(OrderType.ComboMarket, 0.07, 650)]
+        [TestCase(OrderType.ComboLimit, 0.07, 650)]
+        [TestCase(OrderType.ComboLegLimit, 0.07, 650)]
+        [TestCase(OrderType.Limit, 0.07, 650)]
+        [TestCase(OrderType.StopLimit, 0.07, 650)]
+        [TestCase(OrderType.LimitIfTouched, 0.07, 650)]
+        [TestCase(OrderType.StopMarket, 0.07, 650)]
+        [TestCase(OrderType.TrailingStop, 0.07, 650)]
+        [TestCase(OrderType.Market, 0.07, 650)]
+        [TestCase(OrderType.MarketOnClose, 0.07, 650)]
+        [TestCase(OrderType.MarketOnOpen, 0.07, 650)]
         public void USAOptionFee(OrderType orderType, double price, double expectedFees)
         {
             var optionPrice = (decimal)price;
@@ -249,7 +249,7 @@ namespace QuantConnect.Tests.Common.Orders.Fees
             );
 
             Assert.AreEqual(Currencies.USD, fee.Value.Currency);
-            Assert.AreEqual(1m, fee.Value.Amount);
+            Assert.AreEqual(0.65m, fee.Value.Amount);
         }
 
         [Test]

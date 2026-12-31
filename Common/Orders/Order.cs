@@ -373,6 +373,18 @@ namespace QuantConnect.Orders
             {
                 Tag = request.Tag;
             }
+            if (request.Conditions != null)
+            {
+                if (!(Properties is InteractiveBrokersOrderProperties ibProperties))
+                {
+                    ibProperties = new InteractiveBrokersOrderProperties
+                    {
+                        TimeInForce = Properties.TimeInForce
+                    };
+                    Properties = ibProperties;
+                }
+                ibProperties.Conditions = request.Conditions.Select(condition => condition.Clone()).ToList();
+            }
         }
 
         /// <summary>
